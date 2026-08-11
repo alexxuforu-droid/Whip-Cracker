@@ -1,0 +1,24 @@
+[package]
+name = "whip-cracker"
+version = "1.0.0"
+description = "Whip Cracker — a satisfying cartoony whip overlay"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "whip_cracker_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol embeds frontendDist into release builds so the exe works
+# without a dev server running.
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+] }

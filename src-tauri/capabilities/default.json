@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the Whip Cracker overlay and pill windows",
+  "windows": ["overlay", "pill"],
+  "permissions": ["core:default"]
+}

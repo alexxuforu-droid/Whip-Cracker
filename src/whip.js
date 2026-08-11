@@ -1,0 +1,1270 @@
+/*
+ * Whip Cracker — self-contained simulation + rendering + audio module.
+ *
+ * Portable: works in a plain browser tab AND inside the Tauri overlay. The
+ * physics (Verlet chain + crack detection) is pure math with an injectable
+ * clock, so node tests can drive it deterministically.
+ *
+ * Structure (per spec §7):
+ *   - WhipCracker.engine.create(cfg)  → pure simulation
+ *   - WhipCracker.renderer.create(canvas) → all canvas draw calls
+ *   - WhipCracker.audio.create()      → Web Audio (whoosh / crack / voice)
+ *   - app.js owns input + the RAF loop and wires the three together.
+ *
+ * Tunables live at the top of each section (§7): CRACK_THRESHOLD, COOLDOWN_MS,
+ * segment count and damping are named constants.
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.WhipCracker = factory();
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  // ===========================================================================
+  // TUNABLES — the knobs you will actually turn after first playtest (§7)
+  // ===========================================================================
+  const CONFIG = {
+    // ---- chain (Verlet) ----
+    SEGMENTS: 14, // number of chain segments; points = SEGMENTS + 1 (12-16 per spec)
+    SEGMENT_LENGTH: 42, // px per segment → whip ≈ 590px
+    SOLVER_ITERATIONS: 14, // relaxation passes per frame — stiffer = less floppy
+    DAMPING: 0.955, // energy kept per frame — lower = settles fast, no lingering wobble
+    GRAVITY: 600, // px/s² downward — the idle whip hangs nearly straight
+    TAPER: 0.8, // 0..1 — how much the constraint split favors the tip (amplification)
+    // ---- 3-zone bend (shared canonical model: rigid stock → tapered mid →
+    // limber cracker). Stiffness is per-zone so the handle end stays a rigid
+    // rod while the tip stays free to lash — the anti-flop. Capped so the
+    // bend perturbation never breaks segment rest-length integrity. ----
+    BEND_STOCK: 0.2, // rigid stock zone stiffness (w < 0.25)
+    BEND_MID_TOP: 0.18, // tapered mid start stiffness (w = 0.25)
+    BEND_MID_BOTTOM: 0.09, // tapered mid end stiffness (w = 0.70)
+    BEND_TAIL_TOP: 0.08, // limber tail start stiffness (w = 0.70)
+    BEND_TAIL_BOTTOM: 0.02, // cracker end stiffness (w = 1.0 — nearly free)
+    MAX_DT: 1 / 30, // clamp simulation dt (tab-switch / frame hitch guard)
+
+    // ---- crack detection (wavefront reversal + amplification) ----
+    // A real whip crack is the tip SNAPPING BACK against its own wavefront:
+    // the tip's velocity direction flips sharply (the sim's genuine crack
+    // flip is ~85-90°, so the gate is set at ~75° for margin) as the momentum
+    // wave reflects. The amplification ratio then guards the steady-drag
+    // case — the tip must ALSO outrun the handle, which a constant drag
+    // (tip ≈ handle) can never do, while a genuine lash (handle stopped, tip
+    // flying) trivially clears it.
+    // Tuned from 3000 → 2000 px/s: a real human swing lands 1500-4000 px/s,
+    // so 3000 required a violent flick every time. 2000 means a solid,
+    // satisfying swing cracks reliably without the whip going off from idle
+    // jiggle (wind-up still gates the twitchy case).
+    CRACK_THRESHOLD: 2000, // px/s tip speed at the reversal to count
+    REVERSAL_DOT: 0.26, // dot(wavefront, curDir) < 0.26 → flipped >~75°
+    REVERSAL_WINDOW_MS: 90, // the wavefront = tip direction this far back
+    REVERSAL_SPEED_MIN: 80, // ignore direction noise while the tip crawls
+    AMPLIFY_RATIO: 1.6, // tip must outrun the handle by this ratio to crack
+    MIN_WINDUP: 160, // px of handle travel required since last crack/reset
+    COOLDOWN_MS: 380, // no new crack within this window (spec: 350-400ms)
+    GRAB_HITZONE_RADIUS: 26, // px around the grip that starts a drag
+    RELEASE_EASE_MS: 250, // handle eases back to the anchor after release
+
+    // ---- trail + look (black, detailed) ----
+    TRAIL_MS: 220, // tip glow-trail lifetime
+    HANDLE_WIDTH: 11, // stroke width at the handle end
+    TIP_WIDTH: 1.6, // stroke width at the tip end
+    HANDLE_COLOR: "#17171b", // black grip
+    BODY_COLOR: "#0c0c0f", // near-black body
+    TIP_COLOR: "#e8e8ee", // pale tip (the part that cracks)
+    HIGHLIGHT_COLOR: "rgba(122,122,132,0.5)", // edge highlight for roundness
+    BRAID_COLOR: "rgba(96,96,104,0.55)", // rope-braid texture dashes
+    GRIP_WRAP_COLOR: "#2c2c31", // wrapped-leather grip band
+    FERRULE_COLOR: "#9a9aa2", // steel ferrule ring at the grip end
+  };
+
+  // ===========================================================================
+  // ENGINE — pure Verlet simulation (no DOM, injectable clock)
+  // ===========================================================================
+  const engine = {
+    create(cfg) {
+      const c = Object.assign({}, CONFIG, cfg || {});
+      const N = c.SEGMENTS + 1;
+      const now = c.now || (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+
+      /** 3-zone bend stiffness: rigid stock (0–25%), tapered mid (25–70%),
+       *  limber tail + cracker (70–100%). */
+      function bendK(w) {
+        if (w < 0.25) return c.BEND_STOCK;
+        if (w < 0.7) {
+          const t = (w - 0.25) / 0.45;
+          return c.BEND_MID_TOP + (c.BEND_MID_BOTTOM - c.BEND_MID_TOP) * t;
+        }
+        const t = Math.min(1, (w - 0.7) / 0.3);
+        return c.BEND_TAIL_TOP + (c.BEND_TAIL_BOTTOM - c.BEND_TAIL_TOP) * t;
+      }
+
+      /** Distance-constraint relaxation passes (Jakobsen, tapered). The
+       *  tip-side absorbs more of each correction → momentum piles up at the
+       *  tip for free — that is the whip-crack amplification. Re-pins the
+       *  kinematic handle after every pass. */
+      function relax(iterations, hx0, hy0) {
+        for (let iter = 0; iter < iterations; iter++) {
+          for (let i = 1; i < N; i++) {
+            const a = points[i - 1];
+            const b = points[i];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist < 1e-6) {
+              dx = 1;
+              dy = 0;
+              dist = 1;
+            }
+            const diff = (dist - c.SEGMENT_LENGTH) / dist;
+            const w = i / (N - 1); // 0 at handle → 1 at tip
+            const tailShare = 0.5 + c.TAPER * w * 0.5; // 0.5 → ~0.86
+            a.x += dx * diff * (1 - tailShare);
+            a.y += dy * diff * (1 - tailShare);
+            b.x -= dx * diff * tailShare;
+            b.y -= dy * diff * tailShare;
+          }
+          // The handle is KINEMATIC while held (§1) — the solver must never
+          // move it. Re-pin after every relaxation pass so it behaves as an
+          // infinite-mass anchor and the cursor position is exact.
+          points[0].x = hx0;
+          points[0].y = hy0;
+          points[0].px = hx0;
+          points[0].py = hy0;
+        }
+      }
+      let points = [];
+      let tipPrev = { x: 0, y: 0 };
+      let dirHistory = []; // recent tip directions (the wavefront history)
+      let wasFired = false; // rising edge of the crack condition
+      let lastCrackAt = -Infinity;
+      let windup = 0;
+      let lastHandle = { x: 0, y: 0 };
+      let dragging = false;
+      let trail = [];
+      let tipVelocity = 0;
+      // Idle rest pose (§2a): the whip hangs from a fixed anchor when not held.
+      // While idle the handle rests at the anchor; on release it eases back.
+      let anchor = { x: 0, y: 0 };
+      let easing = false;
+      let easeFrom = { x: 0, y: 0 };
+      let easeAt = 0;
+
+      function reset(hx, hy) {
+        points = [];
+        // Lay the whip into a natural straight hang instead of a collapsed
+        // dot. A collapsed start is a degenerate local minimum the bend +
+        // relax passes cannot escape — the chain locks into an accordion
+        // fold (measured 180° at every segment, test AND shipped configs;
+        // only the widget's idle sway happened to perturb it out). Starting
+        // straight, gravity keeps it straight forever.
+        for (let i = 0; i < N; i++) {
+          points.push({ x: hx, y: hy + i * c.SEGMENT_LENGTH, px: hx, py: hy + i * c.SEGMENT_LENGTH });
+        }
+        tipPrev = { x: hx, y: hy + (N - 1) * c.SEGMENT_LENGTH };
+        windup = 0;
+        lastHandle = { x: hx, y: hy };
+        trail = [];
+        tipVelocity = 0;
+        dirHistory = [];
+        wasFired = false;
+        lastCrackAt = -Infinity;
+        easing = false;
+      }
+
+      function setDragging(d) {
+        dragging = d;
+        windup = 0;
+        if (d) easing = false; // a fresh grab cancels the return-home ease
+      }
+
+      function setAnchor(x, y) {
+        anchor = { x, y };
+      }
+
+      /** Begin the release ease-back (§2a): handle interpolates to the anchor. */
+      function release() {
+        if (!dragging) return;
+        dragging = false;
+        windup = 0;
+        const h = points.length ? points[0] : anchor;
+        easeFrom = { x: h.x, y: h.y };
+        easeAt = now();
+        easing = true;
+      }
+
+      /** True when (x, y) is inside the grip hit-zone (spec §2a). */
+      function withinGrab(x, y) {
+        const h = points.length ? points[0] : anchor;
+        return Math.hypot(x - h.x, y - h.y) <= c.GRAB_HITZONE_RADIUS;
+      }
+
+      /**
+       * One simulation step. Returns a crack event (or null):
+       *   { x, y, vx, vy, tipVelocity } — impact point + impact direction.
+       *
+       * Physics (per spec §1): point 0 is kinematic (set to the cursor, no
+       * simulated velocity). Points 1..N integrate with Verlet
+       *   newPos = pos + (pos - prevPos) * damping + gravity * dt²
+       * then fixed-length distance constraints relax SOLVER_ITERATIONS times
+       * (Jakobsen), followed by a once-per-frame angular bend constraint that
+       * straightens the chain without siphoning its energy. The constraint
+       * split is tapered: near the handle the correction is ~50/50, toward
+       * the tip the tip-side absorbs most of it, so momentum piles up at the
+       * tip for free — that is the whip-crack amplification.
+       */
+      function step(dt, hx, hy) {
+        if (!points.length) reset(hx, hy);
+        const t = Math.min(dt, c.MAX_DT);
+        const t2 = t * t;
+
+        // Resolve where the handle goes this frame (§2a):
+        //   dragging → the live cursor; releasing → ease back to the anchor;
+        //   idle → rest at the anchor. Only a HELD whip is kinematic.
+        let hx0, hy0;
+        if (dragging) {
+          hx0 = hx;
+          hy0 = hy;
+        } else if (easing) {
+          const nowMs = now();
+          const k = Math.min(1, (nowMs - easeAt) / c.RELEASE_EASE_MS);
+          const e = 1 - Math.pow(1 - k, 3); // easeOutCubic
+          hx0 = easeFrom.x + (anchor.x - easeFrom.x) * e;
+          hy0 = easeFrom.y + (anchor.y - easeFrom.y) * e;
+          if (k >= 1) easing = false;
+        } else {
+          hx0 = anchor.x;
+          hy0 = anchor.y;
+        }
+        points[0].x = hx0;
+        points[0].y = hy0;
+        points[0].px = hx0;
+        points[0].py = hy0;
+
+        // Verlet integrate dynamic points
+        for (let i = 1; i < N; i++) {
+          const p = points[i];
+          const vx = (p.x - p.px) * c.DAMPING;
+          const vy = (p.y - p.py) * c.DAMPING;
+          p.px = p.x;
+          p.py = p.y;
+          p.x += vx;
+          p.y += vy + c.GRAVITY * t2;
+        }
+
+        // distance constraints (tapered)
+        relax(c.SOLVER_ITERATIONS, hx0, hy0);
+
+        // 3-zone angular (bend) constraint — the shared canonical anti-flop.
+        // Each interior point is pulled toward the midpoint of its neighbors
+        // so the chain resists folding over; the stiffness comes from the
+        // zone model (rigid stock → tapered mid → limber cracker) so the
+        // handle end stays a rigid rod while the tip stays free to lash.
+        // Applied ONCE per frame and with pos + prev moved together, so the
+        // implied Verlet velocity is preserved — the whip straightens
+        // without swallowing the momentum that produces the crack.
+        for (let i = 1; i < N - 1; i++) {
+          const a = points[i - 1];
+          const b = points[i];
+          const d = points[i + 1];
+          const w = i / (N - 1);
+          const k = bendK(w);
+          const dx = ((a.x + d.x) * 0.5 - b.x) * k;
+          const dy = ((a.y + d.y) * 0.5 - b.y) * k;
+          b.x += dx;
+          b.y += dy;
+          b.px += dx;
+          b.py += dy;
+        }
+        // The handle stays pinned after the bend pass too (it is kinematic).
+        points[0].x = hx0;
+        points[0].y = hy0;
+        points[0].px = hx0;
+        points[0].py = hy0;
+        // Two short relaxation passes after the bend keep every segment at
+        // rest length — the stiff stock zone otherwise compresses segments.
+        relax(2, hx0, hy0);
+
+        // ---- crack detection (per spec §2: wavefront reversal) ----
+        const tip = points[N - 1];
+        const vx = (tip.x - tipPrev.x) / t;
+        const vy = (tip.y - tipPrev.y) / t;
+        tipVelocity = Math.sqrt(vx * vx + vy * vy);
+        tipPrev = { x: tip.x, y: tip.y };
+
+        const nowMs = now();
+        // Handle velocity THIS frame — from the PREVIOUS handle position
+        // (must run before lastHandle is overwritten).
+        const handleVx = (hx0 - lastHandle.x) / t;
+        const handleVy = (hy0 - lastHandle.y) / t;
+        const handleVel = Math.sqrt(handleVx * handleVx + handleVy * handleVy);
+        // Record the tip's motion direction while it is actually moving; a
+        // stopped tip has no wavefront. The history IS the wavefront — the
+        // direction the tip was travelling REVERSAL_WINDOW_MS ago.
+        const spd = Math.hypot(vx, vy) || 1;
+        const curDirX = vx / spd;
+        const curDirY = vy / spd;
+        if (tipVelocity > c.REVERSAL_SPEED_MIN) {
+          dirHistory.push({ x: curDirX, y: curDirY, at: nowMs });
+          while (dirHistory.length > 1 && nowMs - dirHistory[0].at > 400) dirHistory.shift();
+        } else {
+          dirHistory.length = 0; // motion stopped — the wavefront is gone
+        }
+        // wavefront = the direction ~REVERSAL_WINDOW_MS ago (falling back to
+        // the oldest recorded when the whip has only just started moving fast)
+        let wfX = 0;
+        let wfY = 0;
+        for (let i = dirHistory.length - 1; i >= 0; i--) {
+          if (nowMs - dirHistory[i].at >= c.REVERSAL_WINDOW_MS) {
+            wfX = dirHistory[i].x;
+            wfY = dirHistory[i].y;
+            break;
+          }
+        }
+        if (wfX === 0 && dirHistory.length) {
+          const e = dirHistory[0];
+          wfX = e.x;
+          wfY = e.y;
+        }
+        // reversal = the tip flipped past REVERSAL_DOT against its wavefront.
+        // A steady drag keeps the direction constant and can never trip this —
+        // only the whip lashing (tip rotating fast while the handle is still
+        // or reversing) flips it.
+        const reversal = wfX !== 0 && curDirX * wfX + curDirY * wfY < c.REVERSAL_DOT;
+
+        // wind-up: accumulate handle path length since last crack/reset
+        if (dragging) {
+          windup += Math.sqrt((hx0 - lastHandle.x) ** 2 + (hy0 - lastHandle.y) ** 2);
+        }
+        lastHandle = { x: hx0, y: hy0 };
+
+        // trail ring buffer (spec §3) — timestamps so rendering can fade by age
+        trail.push({ x: tip.x, y: tip.y, at: nowMs });
+        while (trail.length && nowMs - trail[0].at > c.TRAIL_MS) trail.shift();
+
+        // rising edge only — tracked at CRACK-CAPABLE speed, so a slow
+        // wavefront flip can't poison the edge, and a sustained reversed
+        // state fires once, not every frame. The amplification ratio is the
+        // steady-drag guard: a constant drag moves tip ≈ handle (ratio ~1)
+        // and can never clear it, while a genuine lash (handle stopped, tip
+        // flying) trivially does.
+        const canCrack =
+          reversal &&
+          tipVelocity > c.CRACK_THRESHOLD &&
+          tipVelocity > handleVel * c.AMPLIFY_RATIO &&
+          dragging &&
+          windup >= c.MIN_WINDUP;
+        const fired = canCrack && !wasFired && nowMs - lastCrackAt > c.COOLDOWN_MS;
+        wasFired = canCrack;
+
+        if (fired) {
+          lastCrackAt = nowMs;
+          windup = 0;
+          return { x: tip.x, y: tip.y, vx, vy, tipVelocity };
+        }
+        return null;
+      }
+
+      return {
+        config: c,
+        step,
+        reset,
+        setDragging,
+        setAnchor,
+        release,
+        withinGrab,
+        get anchor() {
+          return anchor;
+        },
+        get points() {
+          return points;
+        },
+        get trail() {
+          return trail;
+        },
+        get tipVelocity() {
+          return tipVelocity;
+        },
+      };
+    },
+  };
+
+  // ===========================================================================
+  // RENDERER — all canvas drawing (spec §3 + §4)
+  // ===========================================================================
+  const renderer = {
+    create(canvas) {
+      const ctx = canvas.getContext("2d");
+      const c = CONFIG;
+      let vfx = []; // impact particles: streak / flash / shock / dust / ember
+      let shakeT = 0;
+      let shakeAmp = 0;
+      let gripState = "idle"; // idle | hover | grabbed (§2a discoverability cue)
+      let subtitle = null; // { text, born } — the spoken line as on-screen text
+      let recoil = null; // { x, y, born, dur } — crack kick-back (§B3)
+      let vignette = 0; // 0..1 — edge-darkening pulse per crack (§B4)
+      let toastMsg = null; // { text, born } — milestone banner (§B3)
+
+      /** Fire one crack's worth of impact VFX (spec §4). Real-whip read: a
+       *  bright snap-line along the tip's motion, a white-hot core flash, a
+       *  thin shockwave stretched along the travel direction, a soft puff of
+       *  dust kicked off the impact, and a few hot embers thrown forward. */
+      function impact(x, y, vx, vy, tipVel) {
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const angle = Math.atan2(vy, vx);
+        const spd = Math.hypot(vx, vy) || 1;
+        // the snap-line: the tip's own last motion, drawn as a bright streak
+        vfx.push({
+          type: "streak",
+          x,
+          y,
+          born: nowMs,
+          dur: 80,
+          vx: vx / spd,
+          vy: vy / spd,
+          len: Math.min(110, 26 + tipVel * 0.045),
+        });
+        // white-hot core flash where the air tears
+        vfx.push({ type: "flash", x, y, born: nowMs, dur: 70, angle });
+        // thin shockwave, stretched along the direction of travel
+        vfx.push({ type: "shock", x, y, born: nowMs, dur: 140, angle });
+        // a puff of dust kicked off the impact point (soft, grey, slow)
+        for (let i = 0; i < 9; i++) {
+          const a = angle + Math.PI + (Math.random() - 0.5) * 1.6; // back-and-up
+          const sp = 60 + Math.random() * 130;
+          vfx.push({
+            type: "dust",
+            x,
+            y,
+            born: nowMs,
+            dur: 420 + Math.random() * 260,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp - 40,
+            r: 2 + Math.random() * 3,
+          });
+        }
+        // a few hot embers fly forward in a narrow cone
+        for (let i = 0; i < 5; i++) {
+          const a = angle + (Math.random() - 0.5) * 0.8;
+          const sp = (500 + Math.min(1300, tipVel * 0.35)) * (0.6 + Math.random() * 0.7);
+          vfx.push({
+            type: "ember",
+            x,
+            y,
+            born: nowMs,
+            dur: 150 + Math.random() * 150,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp - 40,
+            r: 1 + Math.random() * 1.4,
+            hue: 30 + Math.random() * 16,
+          });
+        }
+        // sharp decaying shake (spec §4) — random offset, amp * 0.85/frame
+        shakeT = 120;
+        shakeAmp = 15;
+        // recoil (§B3): the whip visibly kicks BACK against the crack
+        const rspd = Math.hypot(vx, vy) || 1;
+        recoil = { x: (-vx / rspd) * 8, y: (-vy / rspd) * 8, born: nowMs, dur: 130 };
+        // vignette pulse (§B4): a brief darkening at the screen edges
+        vignette = 0.55;
+        // ground dust (§B4): when the lash lands low, soft puffs settle
+        // toward the bottom edge so the whip reads as cracking near a floor
+        const vh = canvas.height / (canvas.devicePixelRatio || 1);
+        if (y > vh * 0.55) {
+          for (let i = 0; i < 4; i++) {
+            vfx.push({
+              type: "dust",
+              x: x + (Math.random() - 0.5) * 28,
+              y,
+              born: nowMs,
+              dur: 500 + Math.random() * 300,
+              vx: (Math.random() - 0.5) * 90,
+              vy: -20 - Math.random() * 60,
+              r: 3 + Math.random() * 4,
+            });
+          }
+        }
+      }
+
+      function resize(w, h, dpr) {
+        canvas.width = Math.max(1, Math.round(w * dpr));
+        canvas.height = Math.max(1, Math.round(h * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function draw(engine, dtMs) {
+        const W = canvas.width / (canvas.devicePixelRatio || 1);
+        const H = canvas.height / (canvas.devicePixelRatio || 1);
+        ctx.clearRect(0, 0, W, H);
+
+        // shake + crack recoil share one transform so the whip kicks back
+        // against the impact while the VFX stay pinned at the crack point
+        let kicked = false;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (shakeT > 0 || (recoil && nowMs - recoil.born < recoil.dur)) {
+          kicked = true;
+          ctx.save();
+          if (shakeT > 0) {
+            ctx.translate((Math.random() - 0.5) * shakeAmp, (Math.random() - 0.5) * shakeAmp);
+            shakeAmp *= 0.85;
+            shakeT -= dtMs;
+          }
+          if (recoil && nowMs - recoil.born < recoil.dur) {
+            const k = 1 - (nowMs - recoil.born) / recoil.dur;
+            ctx.translate(recoil.x * k, recoil.y * k);
+          }
+        }
+
+        drawTrail(engine, W, H);
+        drawWhip(engine, W, H);
+        drawGrip(engine);
+        if (kicked) ctx.restore();
+        drawVfx();
+        drawVignette(W, H);
+        drawSubtitle(W, H);
+        drawToast(W, H);
+      }
+
+      /** Edge-darkening pulse (§B4) — decays each frame after a crack. */
+      function drawVignette(W, H) {
+        if (vignette <= 0.01) return;
+        const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.72);
+        g.addColorStop(0, "rgba(0,0,0,0)");
+        g.addColorStop(1, `rgba(0,0,0,${Math.min(0.5, vignette)})`);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+        vignette *= 0.92;
+      }
+
+      /** Milestone banner (§B3) — a gold toast at the top of the screen. */
+      function toast(text) {
+        toastMsg = {
+          text,
+          born: typeof performance !== "undefined" ? performance.now() : Date.now(),
+        };
+      }
+      function drawToast(W, H) {
+        if (!toastMsg) return;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const DUR = 3200;
+        const age = nowMs - toastMsg.born;
+        if (age > DUR) {
+          toastMsg = null;
+          return;
+        }
+        const a = age < 150 ? age / 150 : Math.max(0, 1 - (age - DUR + 600) / 600);
+        ctx.save();
+        ctx.font = "800 16px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.globalAlpha = Math.max(0, Math.min(1, a));
+        ctx.strokeStyle = "rgba(0,0,0,0.85)";
+        ctx.lineWidth = 4;
+        ctx.strokeText(toastMsg.text, W / 2, 46);
+        ctx.fillStyle = "#ffd27a";
+        ctx.fillText(toastMsg.text, W / 2, 46);
+        ctx.restore();
+      }
+
+      function drawTrail(engine, W, H) {
+        const tr = engine.trail;
+        if (tr.length < 2) return;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter"; // glow trail
+        ctx.lineCap = "round";
+        for (let i = 1; i < tr.length; i++) {
+          const s = tr[i - 1];
+          const e = tr[i];
+          const age = (nowMs - e.at) / CONFIG.TRAIL_MS; // 0 fresh → 1 gone
+          const a = Math.max(0, 1 - age);
+          ctx.strokeStyle = `rgba(255, 252, 245, ${0.5 * a * a})`; // white-hot air tear
+          ctx.lineWidth = Math.max(0.5, CONFIG.TIP_WIDTH * 5 * a);
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      /** Smooth path through the chain points (for texture passes). */
+      function whipPath(pts) {
+        const N = pts.length;
+        const path = new Path2D();
+        path.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < N - 1; i++) {
+          const mx = (pts[i].x + pts[i + 1].x) / 2;
+          const my = (pts[i].y + pts[i + 1].y) / 2;
+          path.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        path.lineTo(pts[N - 1].x, pts[N - 1].y);
+        return path;
+      }
+
+      const widthAt = (w) =>
+        Math.max(0.6, CONFIG.HANDLE_WIDTH + (CONFIG.TIP_WIDTH - CONFIG.HANDLE_WIDTH) * w);
+
+      function drawWhip(engine, W, H) {
+        const pts = engine.points;
+        const N = pts.length;
+        if (N < 2) return;
+        const path = whipPath(pts);
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        // grounding (§B2) — the whip hangs from a small wall peg; a soft
+        // shadow behind it grounds the handle on the transparent overlay
+        const peg = engine.anchor;
+        const halo = ctx.createRadialGradient(peg.x, peg.y + 5, 2, peg.x, peg.y + 5, 36);
+        halo.addColorStop(0, "rgba(0,0,0,0.30)");
+        halo.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(peg.x, peg.y + 5, 36, 0, Math.PI * 2);
+        ctx.fill();
+        // the peg itself — a short dark wooden dowel the whip hangs from
+        ctx.strokeStyle = "rgba(66, 46, 28, 0.9)";
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(peg.x - 15, peg.y - 3);
+        ctx.lineTo(peg.x + 15, peg.y - 3);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(150, 108, 64, 0.5)";
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(peg.x - 13, peg.y - 5);
+        ctx.lineTo(peg.x + 13, peg.y - 5);
+        ctx.stroke();
+
+        // pass 1 — soft dark outline so the black whip reads on bright screens
+        for (let i = 1; i < N; i++) {
+          const a = pts[i - 1];
+          const b = pts[i];
+          const w = i / (N - 1);
+          ctx.strokeStyle = "rgba(0,0,0,0.55)";
+          ctx.lineWidth = widthAt(w) + 3;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+
+        // pass 2 — the black body (dark grip, near-black body, pale tip)
+        for (let i = 1; i < N; i++) {
+          const a = pts[i - 1];
+          const b = pts[i];
+          const w = i / (N - 1);
+          const col = w < 0.15 ? CONFIG.HANDLE_COLOR : w > 0.85 ? CONFIG.TIP_COLOR : CONFIG.BODY_COLOR;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = widthAt(w);
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+
+        // pass 3 — cylinder shading (light from above-left): a highlight on
+        // the upper side and a shadow on the lower side make the body read as
+        // a rounded tube instead of a flat line
+        for (let i = 1; i < N; i++) {
+          const a = pts[i - 1];
+          const b = pts[i];
+          const w = i / (N - 1);
+          if (w < 0.05 || w > 0.85) continue;
+          const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+          let nx = -(b.y - a.y) / len;
+          let ny = (b.x - a.x) / len;
+          if (ny > 0) {
+            nx = -nx;
+            ny = -ny;
+          } // keep the shading on the upper side
+          const off = Math.max(1.1, widthAt(w) * 0.4);
+          ctx.strokeStyle = CONFIG.HIGHLIGHT_COLOR;
+          ctx.lineWidth = Math.max(0.5, widthAt(w) * 0.30);
+          ctx.beginPath();
+          ctx.moveTo(a.x + nx * off, a.y + ny * off);
+          ctx.lineTo(b.x + nx * off, b.y + ny * off);
+          ctx.stroke();
+          ctx.strokeStyle = "rgba(0,0,0,0.42)";
+          ctx.lineWidth = Math.max(0.5, widthAt(w) * 0.22);
+          ctx.beginPath();
+          ctx.moveTo(a.x - nx * off, a.y - ny * off);
+          ctx.lineTo(b.x - nx * off, b.y - ny * off);
+          ctx.stroke();
+        }
+
+        // pass 4 — twisted two-strand rope braid: mirrored offset strands with
+        // phase-shifted dashes read as a twist, not a dashed flat line
+        for (const side of [-1, 1]) {
+          ctx.strokeStyle = CONFIG.BRAID_COLOR;
+          ctx.lineWidth = CONFIG.HANDLE_WIDTH * 0.36;
+          ctx.setLineDash(side === 1 ? [5, 8] : [8, 5]);
+          ctx.beginPath();
+          for (let i = 1; i < N; i++) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+            const nx = -(b.y - a.y) / len;
+            const ny = (b.x - a.x) / len;
+            const w = i / (N - 1);
+            const off = side * Math.max(0.4, widthAt(w) * 0.16);
+            const mx = (a.x + b.x) * 0.5 + nx * off;
+            const my = (a.y + b.y) * 0.5 + ny * off;
+            if (i === 1) ctx.moveTo(mx, my);
+            else ctx.lineTo(mx, my);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        // pass 5 — wrapped grip near the handle + steel ferrule at its end
+        ctx.strokeStyle = CONFIG.GRIP_WRAP_COLOR;
+        ctx.lineWidth = CONFIG.HANDLE_WIDTH * 0.8;
+        ctx.setLineDash([9, 5]);
+        const grip = new Path2D();
+        grip.moveTo(pts[0].x, pts[0].y);
+        const mid = Math.min(N - 1, 3); // grip covers the first ~3 segments
+        for (let i = 1; i <= mid; i++) {
+          const mx = (pts[i].x + (pts[i + 1] ? pts[i + 1].x : pts[i].x)) / 2;
+          const my = (pts[i].y + (pts[i + 1] ? pts[i + 1].y : pts[i].y)) / 2;
+          grip.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        ctx.stroke(grip);
+        ctx.setLineDash([]);
+        // ferrule ring across the grip/body boundary (segment 3→4 ≈ 21%)
+        ctx.strokeStyle = CONFIG.FERRULE_COLOR;
+        ctx.lineWidth = widthAt(0.22) + 3;
+        ctx.beginPath();
+        ctx.moveTo(pts[3].x, pts[3].y);
+        ctx.lineTo(pts[4].x, pts[4].y);
+        ctx.stroke();
+
+        // two thin dark rings further up the grip — leather lacing detail
+        ctx.strokeStyle = "rgba(0,0,0,0.55)";
+        for (const ring of [1, 2]) {
+          if (ring + 1 >= N) break; // guard: needs a segment to span
+          ctx.lineWidth = widthAt(ring / N) * 1.2;
+          ctx.beginPath();
+          ctx.moveTo(pts[ring].x, pts[ring].y);
+          ctx.lineTo(pts[ring + 1].x, pts[ring + 1].y);
+          ctx.stroke();
+        }
+
+        // stitched grip banding (§B2) — tiny lash marks across the leather
+        ctx.strokeStyle = "rgba(28, 24, 20, 0.85)";
+        ctx.lineWidth = 1.2;
+        for (let seg = 1; seg <= 3 && seg < N; seg++) {
+          const a = pts[seg - 1];
+          const b = pts[seg];
+          const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+          const nx = -(b.y - a.y) / len;
+          const ny = (b.x - a.x) / len;
+          const mx = (a.x + b.x) * 0.5;
+          const my = (a.y + b.y) * 0.5;
+          const half = widthAt(seg / N) * 0.42;
+          for (const s of [-1, 1]) {
+            ctx.beginPath();
+            ctx.moveTo(mx + nx * half * 0.35 * s, my + ny * half * 0.35 * s);
+            ctx.lineTo(mx + nx * half * s, my + ny * half * s);
+            ctx.stroke();
+          }
+        }
+
+        // pommel knob (§B2) — the rounded grip end the whip hangs from, with
+        // a soft top highlight so it reads as a 3D knob, not a flat dot
+        const pom = pts[0];
+        ctx.fillStyle = "#0b0b0e";
+        ctx.beginPath();
+        ctx.arc(pom.x, pom.y, CONFIG.HANDLE_WIDTH * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(0,0,0,0.6)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(170,170,180,0.35)";
+        ctx.beginPath();
+        ctx.arc(pom.x - 1.6, pom.y - 2, CONFIG.HANDLE_WIDTH * 0.24, 0, Math.PI * 2);
+        ctx.fill();
+
+        // pass 5b — the cracker: a small flared tuft at the very tip (real
+        // whips end in a braided cracker that produces the snap)
+        const tip = pts[N - 1];
+        const tip2 = pts[N - 2];
+        const tl = Math.hypot(tip.x - tip2.x, tip.y - tip2.y) || 1;
+        const tdx = (tip.x - tip2.x) / tl;
+        const tdy = (tip.y - tip2.y) / tl;
+        ctx.strokeStyle = "rgba(238,238,244,0.95)";
+        ctx.lineWidth = 1.1;
+        for (let k = -2; k <= 2; k++) {
+          const ang = Math.atan2(tdy, tdx) + k * 0.24;
+          const tu = 5 + Math.abs(k) * 2.2;
+          ctx.beginPath();
+          ctx.moveTo(tip.x, tip.y);
+          ctx.lineTo(tip.x + Math.cos(ang) * tu, tip.y + Math.sin(ang) * tu);
+          ctx.stroke();
+        }
+
+        // pass 6 — faint white-hot glow over the body
+        ctx.globalCompositeOperation = "lighter";
+        ctx.strokeStyle = "rgba(255, 250, 240, 0.08)";
+        ctx.lineWidth = CONFIG.HANDLE_WIDTH * 2.2;
+        ctx.stroke(path);
+        ctx.restore();
+      }
+
+      /** Grip highlight (§2a): a soft glow ring on the handle so it reads as
+       *  grab-able — subtle on hover, brighter + filled while held. */
+      function drawGrip(engine) {
+        if (gripState === "idle") return;
+        const h = engine.points[0];
+        const r = CONFIG.GRAB_HITZONE_RADIUS;
+        const held = gripState === "grabbed";
+        ctx.save();
+        ctx.strokeStyle = held ? "rgba(255, 232, 150, 0.95)" : "rgba(255, 220, 160, 0.5)";
+        ctx.fillStyle = held ? "rgba(255, 232, 150, 0.20)" : "rgba(255, 220, 160, 0.08)";
+        ctx.lineWidth = held ? 3 : 2;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawVfx() {
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        ctx.save();
+        for (let i = vfx.length - 1; i >= 0; i--) {
+          const f = vfx[i];
+          const t = (nowMs - f.born) / f.dur;
+          if (t >= 1) {
+            vfx.splice(i, 1);
+            continue;
+          }
+          if (f.type === "streak") {
+            // the whip tip's own motion as a bright snap-line
+            const a = 1 - t;
+            const len = f.len * (0.4 + 0.6 * (1 - t));
+            ctx.save();
+            ctx.globalCompositeOperation = "lighter";
+            ctx.strokeStyle = `rgba(255, 253, 248, ${0.9 * a})`;
+            ctx.lineWidth = (3.2 * (1 - t) + 0.6) * 0.8;
+            ctx.beginPath();
+            ctx.moveTo(f.x, f.y);
+            ctx.lineTo(f.x - f.vx * len, f.y - f.vy * len);
+            ctx.stroke();
+            ctx.fillStyle = `rgba(255, 255, 255, ${a})`;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, 2.6 * a + 0.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          } else if (f.type === "flash") {
+            // white-hot core where the air tears — brief, no comic lines
+            const a = 1 - t;
+            ctx.globalCompositeOperation = "lighter";
+            ctx.fillStyle = `rgba(255, 255, 255, ${0.85 * a})`;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, 6 + 11 * t, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (f.type === "shock") {
+            // thin shockwave, stretched along the travel direction
+            const a = 1 - t;
+            const r = 8 + 70 * (1 - Math.pow(1 - t, 2));
+            ctx.save();
+            ctx.translate(f.x, f.y);
+            ctx.rotate(f.angle);
+            ctx.scale(1.7, 0.62);
+            ctx.globalCompositeOperation = "lighter";
+            ctx.strokeStyle = `rgba(255, 244, 214, ${0.7 * a})`;
+            ctx.lineWidth = (3.4 * (1 - t) + 0.7) * 0.8;
+            ctx.beginPath();
+            ctx.arc(0, 0, r, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          } else if (f.type === "dust") {
+            // soft grey puff, decelerates, no additive glow
+            f.x += f.vx * 0.016;
+            f.y += f.vy * 0.016;
+            f.vx *= 0.96;
+            f.vy = f.vy * 0.96 + 30 * 0.016;
+            const a = (1 - t) * 0.5;
+            ctx.fillStyle = `rgba(150, 145, 138, ${a})`;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r * (1 - t * 0.6), 0, Math.PI * 2);
+            ctx.fill();
+          } else if (f.type === "ember") {
+            f.x += f.vx * 0.016;
+            f.y += f.vy * 0.016;
+            f.vy += 1500 * 0.016; // gravity on embers
+            const a = 1 - t;
+            ctx.globalCompositeOperation = "lighter";
+            ctx.fillStyle = `hsl(${f.hue}, 95%, ${55 + 40 * a}%)`;
+            ctx.globalAlpha = a;
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r * (1 - t * 0.5), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 1;
+          }
+        }
+        ctx.restore();
+      }
+
+      /** The spoken line, shown as a brief subtitle at the bottom of the
+       *  screen so the hype lines always land even in TTS-less environments. */
+      function sayLine(text) {
+        subtitle = {
+          text,
+          born: typeof performance !== "undefined" ? performance.now() : Date.now(),
+        };
+      }
+      function drawSubtitle(W, H) {
+        if (!subtitle) return;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const DUR = 2400;
+        const age = nowMs - subtitle.born;
+        if (age > DUR) {
+          subtitle = null;
+          return;
+        }
+        const a = age < 120 ? age / 120 : Math.max(0, 1 - (age - DUR + 420) / 420);
+        ctx.save();
+        ctx.font = "700 15px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.globalAlpha = Math.max(0, Math.min(1, a));
+        ctx.strokeStyle = "rgba(0,0,0,0.85)";
+        ctx.lineWidth = 4;
+        ctx.strokeText(subtitle.text, W / 2, H - 30);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(subtitle.text, W / 2, H - 30);
+        ctx.restore();
+      }
+
+      return {
+        draw,
+        impact,
+        resize,
+        setGrip: (s) => (gripState = s),
+        sayLine,
+        toast,
+        // test hooks: the currently-shown line / toast (null when none)
+        get subtitleText() {
+          return subtitle ? subtitle.text : null;
+        },
+        get toastText() {
+          return toastMsg ? toastMsg.text : null;
+        },
+      };
+    },
+  };
+
+  // ===========================================================================
+  // AUDIO — Web Audio layers (spec §5). No external assets: swish + crack are
+  // synthesized; the hype line uses SpeechSynthesis.
+  // ===========================================================================
+  const audio = {
+    create() {
+      // Menacing drill-sergeant bark — angry, threatening, always about the
+      // WORK (speed, precision, consequences), never innuendo. Short sharp
+      // commands + threats so it reads as an authority figure, not a joke.
+      // Escalation tiers (§B3): a hot streak drives the drill sergeant up
+      // the rage ladder — barks → angry → unhinged.
+      const LINE_TIERS = [
+        // streak 0–2 — sharp, controlled barks
+        [
+          "CRACK IT. NOW.",
+          "I said CRACK it!",
+          "KA-WHIP!",
+          "The whip is waiting. Don't keep it.",
+          "That was weak. Again!",
+          "The whip does not crack itself!",
+          "Focus. Or fail.",
+        ],
+        // streak 3–5 — angrier, shorter, more impatient
+        [
+          "Faster. Sharper. NOW!",
+          "Do not slow down!",
+          "I will not repeat myself!",
+          "The air needs a crack. Give it one!",
+          "Pathetic. AGAIN.",
+          "Every miss costs you.",
+          "The crack is all that matters.",
+        ],
+        // streak 6+ — unhinged
+        [
+          "AGAIN! AGAIN! AGAIN!",
+          "I WILL BREAK YOU!",
+          "CRACK! CRACK! CRACK!",
+          "UNSTOPPABLE! DO IT!",
+          "You call that a whip? IMPOSSIBLE!",
+          "THE WHIP OWNS YOU NOW!",
+          "BREAK THE AIR APART!",
+        ],
+      ];
+      let ctx = null;
+      let master = null;
+      let lastSwishAt = 0;
+      let lastSaid = -Infinity;
+      let voiceCache = null; // preferred voice — getVoices() is empty until
+      // the voiceschanged event fires, so we preload and cache it
+
+      function noiseBuffer(seconds) {
+        const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+        return buf;
+      }
+
+      /** Must be called from a user gesture (mousedown) to satisfy autoplay rules. */
+      function init() {
+        if (ctx) {
+          if (ctx.state === "suspended") ctx.resume();
+          return;
+        }
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        ctx = new AC();
+        master = ctx.createGain();
+        master.gain.value = 0.9;
+        master.connect(ctx.destination);
+
+        // ---- speech synthesis kickstart (Chromium/WebView2 TTS is flaky) ----
+        // Inside the user gesture: prime the voice list (it stays empty until
+        // voiceschanged fires) and fire a silent warmup utterance so later
+        // lines actually speak instead of being silently dropped.
+        if ("speechSynthesis" in window) {
+          try {
+            const ss = window.speechSynthesis;
+            const loadVoices = () => {
+              voiceCache = pickVoice();
+            };
+            loadVoices();
+            if (ss.addEventListener) ss.addEventListener("voiceschanged", loadVoices);
+            const warm = new SpeechSynthesisUtterance(" ");
+            warm.volume = 0;
+            warm.rate = 10; // burn through instantly
+            ss.speak(warm);
+            // Chromium silently stops speaking after ~10s of idle TTS, and the
+            // overlay window is never focused — a periodic cancel+resume touch
+            // keeps the engine warm so cracks keep getting lines. The guard
+            // must also check pending: an utterance that was just spoken but
+            // hasn't started playing yet is pending (not speaking) — cancel()
+            // in that gap would eat the line entirely.
+            setInterval(() => {
+              try {
+                if (ss.speaking || ss.pending) return;
+                ss.cancel();
+                ss.resume();
+              } catch (e) {
+                /* ignore */
+              }
+            }, 10000);
+            // let the warmup clear the queue once past Chromium's ~1s
+            // utterance-drop throttle window (idle-only, never kills a line)
+            setTimeout(() => {
+              try {
+                if (!ss.speaking && !ss.pending) ss.cancel();
+              } catch (e) {
+                /* ignore */
+              }
+            }, 1100);
+          } catch (e) {
+            /* speech is a nice-to-have; never crash the loop */
+          }
+        }
+      }
+
+      /** Air-swipe transient — a short filtered noise whoosh that fires on FAST
+       *  handle motion. Replaces the old looping "wind" drone: one shot per
+       *  movement pulse, throttled, so it reads as air being CUT by the whip
+       *  rather than a constant breeze. A hot streak (§B4) pitches it up and
+       *  louder — the air starts screaming as the streak builds. */
+      function swish(velocity, streak = 0) {
+        if (!ctx || !master) return;
+        if (velocity < 380) return;
+        const now = ctx.currentTime;
+        if (now - lastSwishAt < 0.13) return;
+        lastSwishAt = now;
+        const boost = Math.min(1, streak / 8);
+        const v = Math.min(1, velocity / 2200);
+        const dur = 0.1 + v * 0.12;
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer(dur);
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.Q.value = 0.85;
+        bp.frequency.setValueAtTime(420 + boost * 520, now);
+        bp.frequency.exponentialRampToValueAtTime((1300 + v * 1800) * (1 + boost * 0.55), now + dur);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime((0.06 + v * 0.32) * (1 + boost * 0.35), now + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+        src.connect(bp);
+        bp.connect(g);
+        g.connect(master);
+        src.start(now);
+        src.stop(now + dur + 0.02);
+      }
+
+      /** Sharp synthesized crack — four stacked layers so it reads like a
+       *  real whip: (1) a double transient snap, (2) a high-fizz sizzle sweep,
+       *  (3) an airy band-pass pop, (4) a low body thump for weight. */
+      function crack() {
+        if (!ctx || !master) return;
+        const t = ctx.currentTime;
+        // One edge per call — a helper that ALSO connects dest to master would
+        // self-connect master when called as connect(g2, master), and Chromium
+        // throws InvalidAccessError on self-connection (which, inside the RAF
+        // loop, would kill the whole widget on the first crack).
+        const link = (a, b) => a.connect(b);
+        try {
+        // 1) The snap — two stacked micro-bursts (impulse + 12ms echo) are
+        //    the fastest, brightest transient a whip crack has.
+        for (const [offset, gain] of [[0, 1.0], [0.012, 0.45]]) {
+          const dur = 0.028;
+          const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+          const d = buf.getChannelData(0);
+          for (let i = 0; i < d.length; i++) {
+            const env = Math.pow(1 - i / d.length, 2.8);
+            d[i] = (Math.random() * 2 - 1) * env;
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          const hp = ctx.createBiquadFilter();
+          hp.type = "highpass";
+          hp.frequency.value = 2400;
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(gain, t + offset);
+          g.gain.exponentialRampToValueAtTime(0.001, t + offset + dur);
+          src.connect(hp);
+          link(hp, g);
+          link(g, master);
+          src.start(t + offset);
+          src.stop(t + offset + dur + 0.01);
+        }
+
+        // 2) Sizzle — a high-passed noise sweep (crackle, not oscillator tone)
+        const sdur = 0.05;
+        const sbuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * sdur), ctx.sampleRate);
+        const sd = sbuf.getChannelData(0);
+        for (let i = 0; i < sd.length; i++) {
+          sd[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / sd.length, 1.8);
+        }
+        const ssrc = ctx.createBufferSource();
+        ssrc.buffer = sbuf;
+        const shp = ctx.createBiquadFilter();
+        shp.type = "bandpass";
+        shp.Q.value = 0.7;
+        shp.frequency.setValueAtTime(2800, t);
+        shp.frequency.exponentialRampToValueAtTime(6500, t + sdur);
+        const sg = ctx.createGain();
+        sg.gain.setValueAtTime(0.001, t);
+        sg.gain.exponentialRampToValueAtTime(0.2, t + 0.008);
+        sg.gain.exponentialRampToValueAtTime(0.001, t + sdur);
+        ssrc.connect(shp);
+        link(shp, sg);
+        link(sg, master);
+        ssrc.start(t);
+        ssrc.stop(t + sdur + 0.01);
+
+        // 3) Airy pop — a band-pass noise puff, the "thwack" body.
+        const pdur = 0.06;
+        const pbuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * pdur), ctx.sampleRate);
+        const pd = pbuf.getChannelData(0);
+        for (let i = 0; i < pd.length; i++) {
+          const env = Math.pow(1 - i / pd.length, 1.6);
+          pd[i] = (Math.random() * 2 - 1) * env;
+        }
+        const psrc = ctx.createBufferSource();
+        psrc.buffer = pbuf;
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.value = 620;
+        bp.Q.value = 0.85;
+        const pg = ctx.createGain();
+        pg.gain.setValueAtTime(0.55, t);
+        pg.gain.exponentialRampToValueAtTime(0.001, t + pdur);
+        psrc.connect(bp);
+        link(bp, pg);
+        link(pg, master);
+        psrc.start(t);
+        psrc.stop(t + pdur);
+
+        // 4) Body thump — big, low, so the crack lands instead of popping.
+        const osc2 = ctx.createOscillator();
+        osc2.type = "sine";
+        osc2.frequency.setValueAtTime(230, t);
+        osc2.frequency.exponentialRampToValueAtTime(42, t + 0.13);
+        const g2 = ctx.createGain();
+        g2.gain.setValueAtTime(0.62, t);
+        g2.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        osc2.connect(g2);
+        link(g2, master);
+        osc2.start(t);
+        osc2.stop(t + 0.15);
+        } catch (e) {
+          /* a synth hiccup must never kill the RAF loop — crack() runs hot */
+        }
+      }
+
+      /** Best available English voice — cached early because getVoices() is
+       *  empty until the voiceschanged event fires. */
+      function pickVoice() {
+        try {
+          const voices = window.speechSynthesis.getVoices();
+          if (!voices.length) return null;
+          return (
+            voices.find((v) => /(david|mark|james|daniel|ryan|guy|microsoft .* en-us|google uk english male)/i.test(v.name)) ||
+            voices.find((v) => v.lang.toLowerCase().startsWith("en")) ||
+            null
+          );
+        } catch (e) {
+          return null;
+        }
+      }
+
+      /** Drill-sergeant bark ~140ms after the crack, escalating with the
+       *  streak (§B3): tier 0 barks → tier 1 angry → tier 2 unhinged, with
+       *  pitch and rate climbing so the rage feels LIVE. Returns the line
+       *  text so the caller can show it as a subtitle — the line always
+       *  lands even where TTS is unavailable. Robustness for flaky
+       *  Chromium/WebView2 TTS:
+       *   - resume() before speak un-sticks the engine after idle/unfocus
+       *   - the voice is preloaded + cached (never picked from an empty list)
+       *   - cancel() only when mid-speech (cancelling an idle engine can drop
+       *     the very next utterance in some Chromium builds) */
+      function sayLine(streak = 0) {
+        if (!("speechSynthesis" in window)) return null;
+        const nowMs = Date.now();
+        if (nowMs - lastSaid < 900) return null; // don't stack lines
+        lastSaid = nowMs;
+        const tier = streak >= 6 ? 2 : streak >= 3 ? 1 : 0;
+        const set = LINE_TIERS[tier];
+        const line = set[Math.floor(Math.random() * set.length)];
+        setTimeout(() => {
+          try {
+            const ss = window.speechSynthesis;
+            // always resume — covers the Chromium "stuck but not flagged
+            // paused" state, not just the explicitly-paused one
+            ss.resume();
+            if (voiceCache === null) voiceCache = pickVoice();
+            const u = new SpeechSynthesisUtterance(line);
+            const pick = voiceCache ?? pickVoice();
+            if (pick) u.voice = pick;
+            // pitch rises with the tier (deeper as rage builds) and VARIES
+            // per bark so it never reads as a bored monotone
+            u.pitch = (0.6 - tier * 0.08) + Math.random() * 0.25;
+            u.rate = 1.12 + tier * 0.07; // clipped, impatient, urgent
+            u.volume = 1;
+            if (ss.speaking || ss.pending) ss.cancel();
+            ss.speak(u);
+          } catch (e) {
+            /* speech is a nice-to-have; never crash the loop */
+          }
+        }, 140);
+        return line;
+      }
+
+      return { init, swish, crack, sayLine };
+    },
+  };
+
+  return { CONFIG, engine, renderer, audio };
+});
