@@ -176,6 +176,11 @@
   let streak = 0;
   let lastCrackAt = -Infinity;
 
+  // impact frames: on crack the whip FREEZES for ~100ms (the classic
+  // fighting-game hit-stop) so the comic stamp + burst own the screen — the
+  // sim is not advanced while now < hitStopUntil.
+  let hitStopUntil = 0;
+
   // milestone toasts (§B3): crack-count landmarks fire a deadpan banner
   const MILESTONES = [
     [10, "10 cracks — the whip is now a percussion instrument"],
@@ -192,6 +197,7 @@
     streak = nowMs - lastCrackAt < 2600 ? streak + 1 : 1;
     lastCrackAt = nowMs;
     crackCount += 1;
+    hitStopUntil = nowMs + 100; // freeze the whip for the impact frame
     render.impact(ev.x, ev.y, ev.vx, ev.vy, ev.tipVelocity);
     sfx.crack();
     // speak the line (tiered by streak) AND show it as a subtitle, so it
@@ -212,21 +218,26 @@
     const dtMs = Math.min(100, ts - lastTs);
     lastTs = ts;
     const dt = dtMs / 1000;
-    // idle pendulum sway (§B2) — the anchor drifts on a slow lazy arc while
-    // the whip is not held (also runs during the release ease-back, which
-    // simply tracks the moving anchor)
-    if (!dragging) {
-      idleT += dtMs;
-      const ph = swayPhase + (idleT / SWAY.periodMs) * Math.PI * 2;
-      const bob = (idleT / SWAY.bobMs) * Math.PI * 2;
-      whip.setAnchor(
-        ANCHOR.x + Math.sin(ph) * SWAY.ampX,
-        ANCHOR.y + Math.sin(bob) * SWAY.ampY * 0.5 + Math.abs(Math.cos(ph * 0.5)) * SWAY.ampY * 0.5
-      );
+    // impact frame: while the whip is frozen, hold its exact pose (no sway,
+    // no sim advance) and let the stamp + burst VFX do the talking.
+    const frozen = ts < hitStopUntil;
+    if (!frozen) {
+      // idle pendulum sway (§B2) — the anchor drifts on a slow lazy arc while
+      // the whip is not held (also runs during the release ease-back, which
+      // simply tracks the moving anchor)
+      if (!dragging) {
+        idleT += dtMs;
+        const ph = swayPhase + (idleT / SWAY.periodMs) * Math.PI * 2;
+        const bob = (idleT / SWAY.bobMs) * Math.PI * 2;
+        whip.setAnchor(
+          ANCHOR.x + Math.sin(ph) * SWAY.ampX,
+          ANCHOR.y + Math.sin(bob) * SWAY.ampY * 0.5 + Math.abs(Math.cos(ph * 0.5)) * SWAY.ampY * 0.5
+        );
+      }
+      const crack = whip.step(dt, cursor.x, cursor.y);
+      if (crack) onCrack(crack);
+      if (dragging) sfx.swish(whip.tipVelocity, streak);
     }
-    const crack = whip.step(dt, cursor.x, cursor.y);
-    if (crack) onCrack(crack);
-    if (dragging) sfx.swish(whip.tipVelocity, streak);
     render.draw(whip, dtMs);
     requestAnimationFrame(loop);
   }
@@ -236,5 +247,13 @@
 
   // tuning hook for playtesting (§7): lets you poke the engine from the
   // console without touching render/input code
-  window.__whip = { whip, config: whip.config, render };
+  window.__whip = {
+    whip,
+    config: whip.config,
+    render,
+    // impact-frame hooks: true while the whip is frozen after a crack, plus
+    // the raw freeze deadline for precise timing checks
+    frozenNow: () => performance.now() < hitStopUntil,
+    hitStopUntil: () => hitStopUntil,
+  };
 })();

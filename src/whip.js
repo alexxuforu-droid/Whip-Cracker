@@ -403,6 +403,8 @@
       let recoil = null; // { x, y, born, dur } — crack kick-back (§B3)
       let vignette = 0; // 0..1 — edge-darkening pulse per crack (§B4)
       let toastMsg = null; // { text, born } — milestone banner (§B3)
+      let stamp = null; // { text, x, y, born, rot } — comic impact word (impact frames)
+      const STAMPS = ["WHAP!", "CRACK!", "SNAP!", "KA-POW!", "FWOMP!", "SNAP-CRACKLE!"];
 
       /** Fire one crack's worth of impact VFX (spec §4). Real-whip read: a
        *  bright snap-line along the tip's motion, a white-hot core flash, a
@@ -483,6 +485,16 @@
             });
           }
         }
+        // comic impact stamp (impact frames): the crack word slams in right
+        // where the whip hit — the app freezes the whip for ~100ms so the
+        // stamp + burst own the screen for a split second.
+        stamp = {
+          text: STAMPS[Math.floor(Math.random() * STAMPS.length)],
+          x,
+          y,
+          born: nowMs,
+          rot: (Math.random() - 0.5) * 0.3,
+        };
       }
 
       function resize(w, h, dpr) {
@@ -519,9 +531,58 @@
         drawGrip(engine);
         if (kicked) ctx.restore();
         drawVfx();
+        drawStamp(W, H);
         drawVignette(W, H);
         drawSubtitle(W, H);
         drawToast(W, H);
+      }
+
+      /** Comic impact stamp (impact frames): a big burst word that slams in
+       *  with an overshoot pop behind a starburst, holds, then pops out. The
+       *  whip is frozen by the app for ~100ms while this owns the screen. */
+      function drawStamp(W, H) {
+        if (!stamp) return;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const DUR = 420;
+        const age = nowMs - stamp.born;
+        if (age > DUR) {
+          stamp = null;
+          return;
+        }
+        const t = age / DUR;
+        const inT = Math.min(1, t / 0.2);
+        const s = 0.4 + 0.6 * inT + 0.25 * Math.sin(Math.min(1, t / 0.3) * Math.PI);
+        const a = t < 0.12 ? t / 0.12 : Math.max(0, 1 - (t - 0.6) / 0.4);
+        const x = Math.max(130, Math.min(W - 130, stamp.x));
+        const y = Math.max(130, Math.min(H - 130, stamp.y));
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(stamp.rot);
+        ctx.scale(s, s);
+        // starburst rays behind the word
+        ctx.strokeStyle = `rgba(255, 230, 160, ${0.55 * a})`;
+        ctx.lineWidth = 3;
+        for (let k = 0; k < 8; k++) {
+          const ang = (k / 8) * Math.PI * 2 + stamp.rot * 0.4;
+          const r0 = 30;
+          const r1 = 46 + (k % 2) * 12;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * r0, Math.sin(ang) * r0);
+          ctx.lineTo(Math.cos(ang) * r1, Math.sin(ang) * r1);
+          ctx.stroke();
+        }
+        ctx.font = "900 62px 'Arial Black', system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.globalAlpha = Math.max(0, Math.min(1, a));
+        ctx.lineWidth = 10;
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(10, 8, 4, 0.95)";
+        ctx.strokeText(stamp.text, 0, 0);
+        ctx.fillStyle = "#fff3c4";
+        ctx.fillText(stamp.text, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.restore();
       }
 
       /** Edge-darkening pulse (§B4) — decays each frame after a crack. */
@@ -950,6 +1011,9 @@
         },
         get toastText() {
           return toastMsg ? toastMsg.text : null;
+        },
+        get stampText() {
+          return stamp ? stamp.text : null;
         },
       };
     },
