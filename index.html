@@ -14,17 +14,41 @@
       <div class="pill-title" data-tauri-drag-region>
         <span class="pill-dot"></span>
         <span data-tauri-drag-region>Whip Cracker</span>
-        <button id="pill-close" type="button" class="pill-close" aria-label="Close Whip Cracker" title="Close">&times;</button>
+        <button id="pill-close" type="button" class="pill-close" aria-label="Close Whip Cracker" title="Close">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </button>
       </div>
       <div class="pill-row">
         <span class="pill-label">Cracks</span>
         <span id="crack-count" class="pill-value">0</span>
       </div>
+      <div class="pill-row pill-row-select">
+        <label class="pill-label" for="profile-select">Whip</label>
+        <select id="profile-select" class="pill-select" title="Whip profile">
+          <option value="bullwhip">Classic Bullwhip</option>
+          <option value="snakewhip">Snakewhip</option>
+          <option value="stockwhip">Stockwhip</option>
+        </select>
+      </div>
+      <div class="pill-row pill-row-select">
+        <label class="pill-label" for="theme-select">Theme</label>
+        <select id="theme-select" class="pill-select" title="Material theme">
+          <option value="midnight">Midnight</option>
+          <option value="ember">Ember</option>
+          <option value="frost">Frost</option>
+          <option value="toxic">Toxic</option>
+        </select>
+      </div>
       <div class="pill-row pill-actions">
         <button id="pass-toggle" type="button">Enable pass-through</button>
+        <button id="sound-toggle" type="button" aria-pressed="false">Sound: On</button>
+        <button id="clear-btn" type="button" aria-pressed="false" title="Clear session counter (F11)">Reset?</button>
         <button id="quit-btn" type="button">Quit</button>
       </div>
-      <div class="pill-hint">Grab the handle, then swing to crack</div>
+      <div id="pill-status" class="pill-status" role="status" aria-live="polite"></div>
+      <div id="pill-session" class="pill-session"></div>
+      <div id="pill-lifetime" class="pill-lifetime"></div>
+      <div class="pill-hint">Grab the handle (or hold Space), then swing to crack</div>
     </div>
 
     <!-- classic scripts: the page runs from disk with zero tooling, and a

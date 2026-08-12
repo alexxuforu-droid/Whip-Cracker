@@ -15,8 +15,15 @@ if (Test-Path $lnk) {
     Write-Output "SHORTCUT MISSING: $lnk"
 }
 
-# Smoke test: launch, confirm alive, kill.
-Start-Process "Z:\Roblox HACKER\NEW PROJECT\whip_widget\src-tauri\target\release\whip-cracker.exe"
+# Smoke test: launch, confirm alive, kill. (v2.0: the stale NEW PROJECT path
+# is gone; the exe lives in THIS repo's src-tauri, same as
+# make-desktop-shortcut.ps1 resolves it.)
+$exe = Join-Path (Split-Path -Parent $PSScriptRoot) "src-tauri\target\release\whip-cracker.exe"
+if (-not (Test-Path $exe)) {
+    Write-Output "EXE MISSING: $exe - build it first (bash build-release.sh)"
+    exit 1
+}
+Start-Process $exe
 Start-Sleep -Seconds 4
 $p = Get-Process whip-cracker -ErrorAction SilentlyContinue
 if ($p) {

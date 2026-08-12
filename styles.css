@@ -12,7 +12,7 @@ body {
   height: 100%;
   overflow: hidden;
   background: transparent; /* required for the Tauri transparent window */
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
   user-select: none;
   -webkit-user-select: none;
   cursor: crosshair;
@@ -33,10 +33,10 @@ body {
   z-index: 100;
   min-width: 208px;
   padding: 10px 12px;
-  border-radius: 14px;
+  border-radius: 10px;
   background: rgba(24, 16, 8, 0.82);
   border: 1px solid rgba(255, 214, 140, 0.22);
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
   color: #f0d9a8;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -65,6 +65,81 @@ body {
 
 .pill-title:active {
   cursor: grabbing;
+}
+
+/* ---- status line (§B5): transient pill messages — errors and feedback ---- */
+.pill-status {
+  margin-top: 6px;
+  font-size: 11px;
+  color: rgba(255, 214, 140, 0.9);
+  text-align: center;
+  min-height: 14px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.pill-status.visible {
+  opacity: 1;
+}
+
+.pill-status.error {
+  color: #ffb3a0;
+}
+
+/* ---- session line (§F8): live session stats in the pill footer ---- */
+.pill-session {
+  margin-top: 6px;
+  font-size: 10px;
+  color: rgba(240, 217, 168, 0.55);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+
+/* ---- lifetime line (model v2 PART B): all-time stats, persisted ---- */
+.pill-lifetime {
+  margin-top: 2px;
+  font-size: 10px;
+  color: rgba(255, 214, 140, 0.38);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+}
+
+/* ---- profile + theme selectors (model v2 PART B) ---- */
+.pill-row-select {
+  margin-top: 6px;
+}
+
+.pill-select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid rgba(255, 214, 140, 0.28);
+  border-radius: 7px;
+  background: rgba(20, 14, 8, 0.9);
+  color: #ffe3b3;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pill-select:hover {
+  border-color: rgba(255, 214, 140, 0.55);
+  background: rgba(30, 21, 12, 0.95);
+}
+
+.pill-select:focus-visible {
+  border-color: #ffb347;
+  box-shadow: 0 0 0 2px rgba(255, 179, 71, 0.25);
+}
+
+.pill-select option {
+  background: #1a1208;
+  color: #ffe3b3;
 }
 
 /* Dedicated close button — ALWAYS visible in every mode so the widget can
@@ -172,10 +247,37 @@ body {
   border-color: #ffb347;
 }
 
+/* F11 clear counter (NEXT_UPDATE_PLAN H4): the armed state is a warm red so
+   a reset never happens by surprise — "Reset?" / "Confirm", never one click. */
+.pill-actions button.armed {
+  background: rgba(255, 90, 60, 0.35);
+  border-color: #ff7a5e;
+  color: #ffd9c8;
+}
+
+.pill-actions button:focus-visible {
+  outline: 2px solid #ffb347;
+  outline-offset: 1px;
+}
+
 .pill-hint {
   margin-top: 8px;
   font-size: 10px;
   color: rgba(240, 217, 168, 0.45);
   text-align: center;
   letter-spacing: 0.04em;
+}
+
+/* reduced motion (no-slop §3): the OS asks, we drop the decorative bits */
+@media (prefers-reduced-motion: reduce) {
+  #pill,
+  .pill-close,
+  .pill-actions button,
+  .pill-select {
+    transition: none;
+  }
+  .pill-dot {
+    animation: none;
+    box-shadow: 0 0 8px rgba(255, 179, 71, 0.9);
+  }
 }

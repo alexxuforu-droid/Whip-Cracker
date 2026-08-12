@@ -1,7 +1,7 @@
 {
   "name": "whip-cracker",
   "private": true,
-  "version": "1.0.0",
+  "version": "3.5.0",
   "description": "Whip Cracker — a satisfying cartoony whip overlay for your desktop.",
   "type": "commonjs",
   "scripts": {

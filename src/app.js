@@ -2,10 +2,11 @@
  * Whip Cracker — app bootstrap.
  *
  * Responsibilities (separate from whip.js per spec §7):
- *   - input handling (mouse tracking, drag state)
+ *   - input handling (mouse tracking, drag state, keyboard crack mode)
  *   - the requestAnimationFrame loop (fixed-timestep-ish simulation)
  *   - wiring: crack event → renderer.impact() + audio.crack() + audio.sayLine()
- *   - UI: crack counter, close button, pass-through toggle (Tauri), quit
+ *   - UI: crack counter, sound toggle, close button, pass-through toggle (Tauri),
+ *     quit, session stats
  *
  * Two Tauri window modes, selected by URL query:
  *   index.html?mode=overlay  → the full-screen transparent whip surface
@@ -14,8 +15,10 @@
  * embedded in the corner so everything still works.
  *
  * The pill markup is IDENTICAL in both modes and wired by one function
- * (wirePill) so the close button, pass-through toggle and counter behave the
- * same everywhere — the widget can never trap you on screen.
+ * (wirePill) so the close button, pass-through toggle, sound toggle and
+ * counter behave the same everywhere — the widget can never trap you on
+ * screen. Errors surface as a pill status line (§B5), never a silent
+ * console.error.
  */
 (function () {
   "use strict";
@@ -27,25 +30,106 @@
   const canvas = document.getElementById("stage");
   const pillEl = document.getElementById("pill");
   const counterEl = document.getElementById("crack-count");
+  const profileEl = document.getElementById("profile-select");
+  const themeEl = document.getElementById("theme-select");
+  const lifetimeEl = document.getElementById("pill-lifetime");
   const modeBtn = document.getElementById("mode-toggle");
   const passBtn = document.getElementById("pass-toggle");
+  const soundBtn = document.getElementById("sound-toggle");
   const quitBtn = document.getElementById("quit-btn");
   const closeBtn = document.getElementById("pill-close");
+  const clearBtn = document.getElementById("clear-btn");
+  const statusEl = document.getElementById("pill-status");
+  const sessionEl = document.getElementById("pill-session");
 
   if (!canvas) return;
+
+  // ---- persisted preferences (PART B) --------------------------------
+  // profile = the whip's physics feel; theme = its material palette. Both
+  // survive restarts; the selects below reflect and mutate them live.
+  let profileId = "bullwhip";
+  let themeId = "midnight";
+  let allTime = { cracks: 0, bestStreak: 0 };
+  try {
+    profileId = localStorage.getItem("whipcracker.profile") || "bullwhip";
+    themeId = localStorage.getItem("whipcracker.theme") || "midnight";
+    const at = JSON.parse(localStorage.getItem("whipcracker.alltime") || "null");
+    if (at && typeof at.cracks === "number") allTime = { cracks: at.cracks, bestStreak: at.bestStreak || 0 };
+  } catch (e) {
+    /* storage unavailable — defaults */
+  }
+  const savePrefs = () => {
+    try {
+      localStorage.setItem("whipcracker.profile", profileId);
+      localStorage.setItem("whipcracker.theme", themeId);
+      localStorage.setItem("whipcracker.alltime", JSON.stringify(allTime));
+    } catch (e) {
+      /* ignore */
+    }
+  };
+
+  // ---- shared state (declared up here so BOTH modes can wire the pill; the
+  // overlay branch assigns the live render/audio objects below) ----
+  let sfx = null;
+  let render = null;
+  let crackCount = 0;
+  let bestStreak = 0;
+  let streak = 0;
+  let lastCrackAt = -Infinity;
+  let muted = false;
+  try {
+    muted = localStorage.getItem("whipcracker.muted") === "1";
+  } catch (e) {
+    /* storage unavailable — default unmuted */
+  }
+
+  // status line helper — shared by the pill wiring AND the profile/theme
+  // selectors (they live in the overlay branch, wirePill may not have run yet)
+  let statusTimer = 0;
+  const setStatus = (text, isError) => {
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    statusEl.classList.toggle("error", !!isError);
+    statusEl.classList.add("visible");
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => statusEl.classList.remove("visible"), 3200);
+  };
 
   // ---- pill controls (SAME markup, SAME wiring, every mode) ----------------
   // Tauri: quits the app. Browser: closes the tab. If the browser refuses
   // window.close(), Esc still works (and the hint text tells you how).
   function wirePill() {
+
+    const renderSession = () => {
+      if (sessionEl) {
+        sessionEl.textContent = `Session ${crackCount} cracks · best streak ×${bestStreak}`;
+      }
+    };
+
     const closeApp = () => {
+      // teardown (§B4): clear the TTS keepalive before the window goes
+      if (sfx) {
+        try {
+          sfx.destroy();
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      // farewell toast (§F8): the whip salutes the session on the way out
+      if (render) {
+        render.toast(
+          `Session: ${crackCount} cracks · best streak ×${bestStreak} — the whip salutes you.`
+        );
+      }
       if (IS_TAURI) {
-        window.__TAURI__.core.invoke("quit_app").catch((e) => console.error("quit:", e));
+        window.__TAURI__.core
+          .invoke("quit_app")
+          .catch(() => setStatus("Couldn't quit — press Esc", true));
       } else {
         try {
           window.close();
         } catch (e) {
-          /* some browsers block window.close(); Esc is the fallback */
+          setStatus("Couldn't close — press Esc", true);
         }
       }
     };
@@ -56,10 +140,92 @@
       passBtn.textContent = enabled ? "Disable pass-through" : "Enable pass-through";
     };
 
+    const setSoundLabel = () => {
+      if (!soundBtn) return;
+      soundBtn.setAttribute("aria-pressed", String(muted));
+      soundBtn.textContent = muted ? "Sound: Off" : "Sound: On";
+    };
+
     if (pillEl) pillEl.classList.add("visible");
     if (closeBtn) closeBtn.addEventListener("click", closeApp);
     if (quitBtn) quitBtn.addEventListener("click", closeApp);
     if (modeBtn) modeBtn.style.display = "none";
+
+    // Sound toggle (§F7): silences SFX + voice, persists across sessions.
+    if (soundBtn) {
+      soundBtn.addEventListener("click", () => {
+        muted = !muted;
+        try {
+          localStorage.setItem("whipcracker.muted", muted ? "1" : "0");
+        } catch (e) {
+          /* ignore */
+        }
+        setSoundLabel();
+        setStatus(muted ? "Muted — the whip is disappointed" : "Sound on — the whip is pleased");
+      });
+    }
+    setSoundLabel();
+
+    // F11 clear counter (NEXT_UPDATE_PLAN H4): the session counts reset only
+    // through a two-state confirm — "Reset?" arms, "Confirm" fires, and Esc
+    // or a 4s timeout disarms. Mirror-resets over the event bus so both
+    // windows' counters zero together (same pattern as the crack counter).
+    const clearState = WhipCracker.counter.createClear();
+    let disarmTimer = 0;
+    const clearLabel = () => {
+      if (!clearBtn) return;
+      clearBtn.textContent = clearState.armed ? "Confirm" : "Reset?";
+      clearBtn.classList.toggle("armed", clearState.armed);
+      clearBtn.setAttribute("aria-pressed", String(clearState.armed));
+    };
+    const disarmClear = () => {
+      clearState.cancel();
+      clearLabel();
+    };
+    const applyClear = () => {
+      const zeroed = WhipCracker.counter.clearSession(crackCount, bestStreak);
+      crackCount = zeroed.crackCount;
+      streak = 0;
+      bestStreak = zeroed.bestStreak;
+      clearTimeout(disarmTimer);
+      disarmClear();
+      if (counterEl) counterEl.textContent = "0";
+      renderSession();
+      if (typeof renderLifetime === "function") renderLifetime(); // overlay only
+      setStatus(zeroed.cleared ? "Counter cleared — fresh slate" : "Nothing to clear yet");
+      if (IS_TAURI && window.__TAURI__.event) {
+        window.__TAURI__.event.emit("counter_cleared", { count: 0 });
+      }
+    };
+    const armClear = () => {
+      clearState.arm();
+      clearLabel();
+      setStatus("Reset? — confirm again, or press Esc to cancel");
+      clearTimeout(disarmTimer);
+      disarmTimer = setTimeout(disarmClear, 4000);
+    };
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        if (clearState.armed) applyClear();
+        else armClear();
+      });
+    }
+    window.addEventListener("keydown", (e) => {
+      if (e.key !== "F11") return;
+      e.preventDefault();
+      if (clearState.armed) applyClear();
+      else armClear();
+    });
+    if (IS_TAURI && window.__TAURI__.event) {
+      window.__TAURI__.event.listen("counter_cleared", () => {
+        crackCount = 0;
+        streak = 0;
+        bestStreak = 0;
+        if (counterEl) counterEl.textContent = "0";
+        renderSession();
+        if (typeof renderLifetime === "function") renderLifetime();
+      });
+    }
 
     // Pass-through state lives on ONE button per window; both windows (pill +
     // overlay) have one, so mirror the toggle over the event bus to keep them
@@ -67,12 +233,18 @@
     if (passBtn) {
       passBtn.addEventListener("click", () => {
         const next = passBtn.getAttribute("aria-pressed") !== "true";
-        setPassLabel(next);
+        // Optimistic only AFTER the backend confirms: on failure revert the
+        // label so the button never lies about the overlay's real state.
         if (IS_TAURI) {
           window.__TAURI__.core
             .invoke("set_overlay_pass_through", { enabled: next })
-            .catch((e) => console.error("pass-through:", e));
-          window.__TAURI__.event.emit("pass_through", { enabled: next });
+            .then(() => {
+              setPassLabel(next);
+              window.__TAURI__.event.emit("pass_through", { enabled: next });
+            })
+            .catch(() => setStatus("Couldn't switch pass-through — try again", true));
+        } else {
+          setPassLabel(next);
         }
       });
     }
@@ -82,14 +254,29 @@
       });
     }
 
-    // Esc quits/attempts close in EVERY mode (Tauri quit, browser close).
+    // Esc quits/attempts close in EVERY mode (Tauri quit, browser close) —
+    // EXCEPT while the counter clear is armed: Esc then cancels the reset
+    // instead of closing the app (never trap a half-confirmed reset).
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeApp();
+      if (e.key !== "Escape") return;
+      if (clearState.armed) {
+        clearTimeout(disarmTimer);
+        disarmClear();
+        setStatus("Clear cancelled — nothing was reset");
+      } else {
+        closeApp();
+      }
     });
+
+    renderSession();
   }
 
   if (MODE === "pill") {
     // Pill window: no game loop — just the control surface + counter mirror.
+    // The profile/theme selects need the canvas whip, so they're hidden here
+    // (the overlay window owns them; changes there are what matter).
+    if (profileEl) profileEl.closest(".pill-row-select").style.display = "none";
+    if (themeEl) themeEl.closest(".pill-row-select").style.display = "none";
     wirePill();
     if (counterEl) counterEl.textContent = "0";
     if (IS_TAURI && window.__TAURI__.event) {
@@ -103,9 +290,9 @@
   }
 
   // ---- overlay mode -------------------------------------------------------
-  const whip = WhipCracker.engine.create();
-  const render = WhipCracker.renderer.create(canvas);
-  const sfx = WhipCracker.audio.create();
+  let whip = WhipCracker.engine.create({ profile: profileId });
+  render = WhipCracker.renderer.create(canvas, { theme: themeId });
+  sfx = WhipCracker.audio.create();
 
   // Idle rest pose (§2a): the whip hangs from a fixed peg near the top-left.
   // While unheld it sways on a slow lazy pendulum (§B2) so it feels alive
@@ -119,11 +306,20 @@
   whip.setAnchor(ANCHOR.x, ANCHOR.y);
   whip.reset(ANCHOR.x, ANCHOR.y);
 
+  // keyboard crack mode (§D6/F10): hold Space → the handle sweeps a scripted
+  // radial arc aimed at the screen centre (engine.sweepPos is the same eased
+  // driver the machines use); the tip reversal at the sweep end fires the
+  // crack gate. Release returns the handle. Full keyboard play.
+  const KB_CYCLE_MS = 900;
+  const KB_SWEEP_W = 380;
+  let kbActive = false;
+  let kbT = 0;
+  const kbTarget = () => ({ x: window.innerWidth / 2, y: window.innerHeight / 3 });
+
   let cursor = { x: window.innerWidth / 2, y: window.innerHeight / 3 };
   let dragging = false;
   let hovering = false;
   let lastTs = performance.now();
-  let crackCount = 0;
 
   // input — listen to BOTH pointer and mouse events so the widget works in
   // every webview/automation context, not just ones that fire PointerEvents.
@@ -160,8 +356,36 @@
   window.addEventListener("mousemove", (e) => { move(e); updateHover(e.clientX, e.clientY); });
   window.addEventListener("pointercancel", up);
   window.addEventListener("mouseleave", () => {
-    // leaving the surface ends the drag but keeps the whip where it was
+    // leaving the surface ends the drag but keeps the whip where it was;
+    // a keyboard sweep is NOT a pointer drag — never cancel it on mouseleave
+    if (kbActive) return;
     if (dragging) up();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.repeat || e.code !== "Space" || dragging) return;
+    kbActive = true;
+    kbT = 0;
+    dragging = true;
+    sfx.init();
+    whip.setDragging(true);
+    e.preventDefault();
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.code !== "Space" || !kbActive) return;
+    kbActive = false;
+    dragging = false;
+    whip.release();
+    e.preventDefault(); // a focused pill button must not activate on Space keyup
+  });
+  // Focus-loss safety net: Alt+Tab, Win-key or a system dialog while Space is
+  // held means the keyup may never arrive — release the sweep so the whip
+  // doesn't keep swinging with no way to stop it.
+  window.addEventListener("blur", () => {
+    if (!kbActive) return;
+    kbActive = false;
+    dragging = false;
+    whip.release();
   });
 
   function resize() {
@@ -171,15 +395,53 @@
   resize();
   updateHover(cursor.x, cursor.y);
 
-  // streak (§B3): consecutive cracks within 2.6s build it up — it escalates
-  // the drill sergeant's rage tiers and the swish pitch; any pause resets it
-  let streak = 0;
-  let lastCrackAt = -Infinity;
-
   // impact frames: on crack the whip FREEZES for ~100ms (the classic
   // fighting-game hit-stop) so the comic stamp + burst own the screen — the
   // sim is not advanced while now < hitStopUntil.
   let hitStopUntil = 0;
+
+  // profile + theme selectors (PART B). Swapping the profile rebuilds the
+  // engine (segments/length/stiffness differ) and re-anchors it; the theme
+  // just re-skins the renderer. Both persist.
+  if (profileEl) profileEl.value = profileId;
+  if (themeEl) themeEl.value = themeId;
+  if (profileEl) {
+    profileEl.addEventListener("change", () => {
+      const next = profileEl.value;
+      if (next === profileId) return;
+      profileId = next;
+      savePrefs();
+      // release any active drag so the old chain never leaks into the new one
+      if (dragging) up();
+      whip = WhipCracker.engine.create({ profile: profileId });
+      whip.setAnchor(ANCHOR.x, ANCHOR.y);
+      whip.reset(ANCHOR.x, ANCHOR.y);
+      dragging = false;
+      kbActive = false;
+      hitStopUntil = 0;
+      // __whip reads the live engine through getters — no manual sync needed
+      const name = (WhipCracker.PROFILES[profileId] || {}).name || profileId;
+      setStatus(`Switched to the ${name}`);
+    });
+  }
+  if (themeEl) {
+    themeEl.addEventListener("change", () => {
+      const next = themeEl.value;
+      if (next === themeId) return;
+      themeId = next;
+      savePrefs();
+      render.setTheme(themeId);
+      setStatus(`Theme: ${(WhipCracker.THEMES[themeId] || {}).name || themeId}`);
+    });
+  }
+
+  // all-time stats (PART B) — lifetime cracks + best streak, persisted, shown
+  // in the pill footer so the session line and the lifetime line read clearly
+  const renderLifetime = () => {
+    if (lifetimeEl) {
+      lifetimeEl.textContent = `All time: ${allTime.cracks.toLocaleString()} cracks · best streak ×${allTime.bestStreak}`;
+    }
+  };
 
   // milestone toasts (§B3): crack-count landmarks fire a deadpan banner
   const MILESTONES = [
@@ -196,19 +458,28 @@
     const nowMs = performance.now();
     streak = nowMs - lastCrackAt < 2600 ? streak + 1 : 1;
     lastCrackAt = nowMs;
+    if (streak > bestStreak) bestStreak = streak;
     crackCount += 1;
+    allTime.cracks += 1;
+    if (streak > allTime.bestStreak) allTime.bestStreak = streak;
+    savePrefs();
     hitStopUntil = nowMs + 100; // freeze the whip for the impact frame
-    render.impact(ev.x, ev.y, ev.vx, ev.vy, ev.tipVelocity);
-    sfx.crack();
+    render.impact(ev.x, ev.y, ev.vx, ev.vy, ev.tipVelocity, ev.power);
+    if (!muted) sfx.crack(ev.power);
     // speak the line (tiered by streak) AND show it as a subtitle, so it
-    // always lands
-    const line = sfx.sayLine(streak);
+    // always lands. Muted = full silence: no voice, no subtitle either
+    // (the pill status already told you the whip is disappointed).
+    const line = !muted ? sfx.sayLine(streak) : null;
     if (line) render.sayLine(line);
     while (nextMilestone < MILESTONES.length && crackCount >= MILESTONES[nextMilestone][0]) {
       render.toast(MILESTONES[nextMilestone][1]);
       nextMilestone++;
     }
     if (counterEl) counterEl.textContent = String(crackCount);
+    if (sessionEl) {
+      sessionEl.textContent = `Session ${crackCount} cracks · best streak ×${bestStreak}`;
+    }
+    renderLifetime();
     if (IS_TAURI && window.__TAURI__.event) {
       window.__TAURI__.event.emit("crack", { count: crackCount });
     }
@@ -234,9 +505,18 @@
           ANCHOR.y + Math.sin(bob) * SWAY.ampY * 0.5 + Math.abs(Math.cos(ph * 0.5)) * SWAY.ampY * 0.5
         );
       }
-      const crack = whip.step(dt, cursor.x, cursor.y);
+      let hx = cursor.x;
+      let hy = cursor.y;
+      if (kbActive) {
+        kbT += dtMs;
+        const t = kbTarget();
+        const p = WhipCracker.engine.sweepPos(ANCHOR.x, ANCHOR.y, t.x, t.y, kbT, KB_CYCLE_MS, KB_SWEEP_W);
+        hx = p.x;
+        hy = p.y;
+      }
+      const crack = whip.step(dt, hx, hy);
       if (crack) onCrack(crack);
-      if (dragging) sfx.swish(whip.tipVelocity, streak);
+      if (dragging && !muted) sfx.swish(whip.tipVelocity, streak);
     }
     render.draw(whip, dtMs);
     requestAnimationFrame(loop);
@@ -244,16 +524,38 @@
   requestAnimationFrame(loop);
 
   wirePill();
+  renderLifetime();
 
   // tuning hook for playtesting (§7): lets you poke the engine from the
-  // console without touching render/input code
+  // console without touching render/input code. Getters so a profile swap
+  // (which rebuilds the engine) is always reflected here.
   window.__whip = {
-    whip,
-    config: whip.config,
+    get whip() {
+      return whip;
+    },
+    get config() {
+      return whip.config;
+    },
+    get profileId() {
+      return profileId;
+    },
+    get themeId() {
+      return themeId;
+    },
+    get allTime() {
+      return allTime;
+    },
     render,
     // impact-frame hooks: true while the whip is frozen after a crack, plus
     // the raw freeze deadline for precise timing checks
     frozenNow: () => performance.now() < hitStopUntil,
     hitStopUntil: () => hitStopUntil,
+    keyboard: {
+      active: () => kbActive,
+      sweepPos: (tMs, cycleMs, sweepW) =>
+        WhipCracker.engine.sweepPos(
+          ANCHOR.x, ANCHOR.y, kbTarget().x, kbTarget().y, tMs, cycleMs, sweepW
+        ),
+    },
   };
 })();

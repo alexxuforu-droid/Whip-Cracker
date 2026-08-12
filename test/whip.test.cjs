@@ -8,7 +8,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { engine, CONFIG } = require("../src/whip.js");
+const { engine, CONFIG, PROFILES, crackPower, counter } = require("../src/whip.js");
 
 const DT = 1 / 60;
 
@@ -341,6 +341,210 @@ test("3-zone bend — held sideways, the stock stays a rigid rod while the tail 
     tail > stock + (4 * Math.PI) / 180,
     `tail must droop clearly more than the stock (stock ${toDeg(stock)}°, tail ${toDeg(tail)}°)`
   );
+});
+
+test("ship the three shared whip profiles (canonical with the game)", () => {
+  // Mirrors WHIP WHIPPER/src/game/tests/canonical.test.ts — the consistency
+  // script cross-checks these values, but a mirror here prevents drift if the
+  // widget suite ever diverges from the checker.
+  const p = PROFILES;
+  assert.equal(p.bullwhip.id, "bullwhip");
+  assert.equal(p.snakewhip.id, "snakewhip");
+  assert.equal(p.stockwhip.id, "stockwhip");
+  assert.equal(p.snakewhip.SEGMENTS, 10);
+  assert.equal(p.stockwhip.SEGMENTS, 16);
+  assert.ok(p.stockwhip.BEND_STOCK > p.bullwhip.BEND_STOCK);
+  assert.equal(p.bullwhip.CRACKER, 1.0);
+  assert.equal(p.snakewhip.CRACKER, 1.2);
+  assert.equal(p.stockwhip.CRACKER, 0.9);
+});
+
+test("canonical spec table — shared tunables incl. the physics feel pass", () => {
+  // Mirrors WHIP WHIPPER/src/game/tests/canonical.test.ts + the consistency
+  // script KEYS. BEND_LAG/SETTLE/TAIL_DROOP are the final feel-pass keys
+  // (FINAL_RELEASE_PLAN §0.1); TIP_OVERSHOOT_* was dropped after probing
+  // showed bend relaxation is a no-op for the wave.
+  const canon = {
+    SEGMENTS: 14,
+    SOLVER_ITERATIONS: 14,
+    DAMPING: 0.955,
+    GRAVITY: 600,
+    BEND_STOCK: 0.2,
+    BEND_MID_TOP: 0.18,
+    BEND_MID_BOTTOM: 0.11,
+    BEND_TAIL_TOP: 0.1,
+    BEND_TAIL_BOTTOM: 0.04,
+    CRACK_THRESHOLD: 2000,
+    REVERSAL_DOT: 0.26,
+    REVERSAL_WINDOW_MS: 90,
+    REVERSAL_SPEED_MIN: 80,
+    AMPLIFY_RATIO: 1.6,
+    MIN_WINDUP: 160,
+    COOLDOWN_MS: 380,
+    TRAIL_MS: 220,
+    CRACK_POWER_EXP: 0.55,
+    // physics feel pass (§0.1)
+    BEND_LAG_K: 0.6,
+    BEND_LAG_MS: 150,
+    SETTLE_MIN: 60,
+    TAIL_DROOP_K: 0.4,
+  };
+  for (const [key, expected] of Object.entries(canon)) {
+    assert.equal(CONFIG[key], expected, key);
+  }
+});
+
+test("settle droop — held out to the side at SHIPPED tunables, the stock stays rigid while the tail hangs", () => {
+  // §0.1.3: after a real flick + hold (no config overrides) the limber tail
+  // visibly droops while the stock stays a rigid rod. This was the gap the
+  // restore exposed — with the tail bend relaxed while the hand is still
+  // (TAIL_DROOP_K), the tail folds > 12° while the stock stays < 2.5°.
+  let t = 0;
+  const whip = engine.create({ now: () => t });
+  whip.setAnchor(400, 300);
+  whip.reset(400, 300);
+  whip.setDragging(true);
+  for (let f = 1; f <= 15; f++) whip.step(DT, 400 + 20 * f, 300); // flick right
+  for (let f = 1; f <= 300; f++) whip.step(DT, 700, 300); // hold still
+  const pts = whip.points;
+  const foldAt = (i) => {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const d = pts[i + 1];
+    const v1x = b.x - a.x;
+    const v1y = b.y - a.y;
+    const v2x = d.x - b.x;
+    const v2y = d.y - b.y;
+    const len1 = Math.hypot(v1x, v1y) || 1;
+    const len2 = Math.hypot(v2x, v2y) || 1;
+    const dot = (v1x * v2x + v1y * v2y) / (len1 * len2);
+    const cross = Math.abs(v1x * v2y - v1y * v2x) / (len1 * len2);
+    return (Math.atan2(cross, dot) * 180) / Math.PI;
+  };
+  const stock = foldAt(1);
+  const tail = foldAt(pts.length - 2);
+  assert.ok(stock < 2.5, `stock must stay a rigid rod, folded ${stock.toFixed(1)}°`);
+  assert.ok(tail > 12, `tail must visibly droop, folded ${tail.toFixed(1)}°`);
+});
+
+test("natural momentum wave — a violent lash runs a fold peak from the handle to the tip", () => {
+  // §0.1.1: the classic sim ALREADY runs the wave — the fold peak travels
+  // down the chain (momentum + tapered constraint split, no kink injection).
+  // Lock it in so it can't regress into rigid rotation.
+  let t = 0;
+  const whip = engine.create({ now: () => t });
+  whip.setAnchor(400, 300);
+  whip.reset(400, 300);
+  whip.setDragging(true);
+  for (let f = 1; f <= 14; f++) whip.step(DT, 400 + 40 * f, 300); // violent sweep
+  let furthest = 0;
+  for (let f = 1; f <= 30; f++) {
+    whip.step(DT, 960, 300); // stop dead → the wave runs handle→tip
+    const pts = whip.points;
+    let peak = 1;
+    let peakFold = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const d = pts[i + 1];
+      const v1x = b.x - a.x;
+      const v1y = b.y - a.y;
+      const v2x = d.x - b.x;
+      const v2y = d.y - b.y;
+      const l1 = Math.hypot(v1x, v1y) || 1;
+      const l2 = Math.hypot(v2x, v2y) || 1;
+      const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      const cross = Math.abs(v1x * v2y - v1y * v2x) / (l1 * l2);
+      const fold = (Math.atan2(cross, dot) * 180) / Math.PI;
+      if (fold > peakFold) {
+        peakFold = fold;
+        peak = i;
+      }
+    }
+    furthest = Math.max(furthest, peak);
+    if (furthest >= pts.length - 3) break; // the wave reached the tail zone
+  }
+  assert.ok(
+    furthest >= whip.points.length - 3,
+    `the fold peak must travel to the tip (reached i=${furthest})`
+  );
+});
+
+test("bend-lag keeps the coil through a handle reversal (grip torque)", () => {
+  // §0.1.2: after a sharp direction reversal the whip keeps its curve while
+  // the hand commits; with lag disabled the bend straightens it faster. A/B
+  // on BEND_LAG_K measures the mid-chain belly (perpendicular offset from
+  // the handle→tip line) right after the reversal.
+  const belly = (lagK) => {
+    let t = 0;
+    const whip = engine.create({ now: () => t, BEND_LAG_K: lagK, BEND_LAG_MS: 150 });
+    whip.setAnchor(400, 300);
+    whip.reset(400, 300);
+    whip.setDragging(true);
+    for (let f = 1; f <= 12; f++) whip.step(DT, 400 + 25 * f, 300); // sweep right fast
+    let maxBelly = 0;
+    for (let f = 1; f <= 6; f++) {
+      whip.step(DT, 700 - 45 * f, 300); // reverse hard (left)
+      const pts = whip.points;
+      const hx = pts[0].x;
+      const hy = pts[0].y;
+      const tip = pts[pts.length - 1];
+      const dx = tip.x - hx;
+      const dy = tip.y - hy;
+      const len = Math.hypot(dx, dy) || 1;
+      for (let i = 1; i < pts.length - 1; i++) {
+        const perp = Math.abs((pts[i].x - hx) * dy - (pts[i].y - hy) * dx) / len;
+        maxBelly = Math.max(maxBelly, perp);
+      }
+    }
+    return maxBelly;
+  };
+  const withLag = belly(0.6);
+  const noLag = belly(0);
+  assert.ok(
+    withLag > noLag * 1.15,
+    `lag must keep the coil (belly ${withLag.toFixed(0)} vs ${noLag.toFixed(0)}px)`
+  );
+});
+
+test("crack power v2.5 — the shared formula is sharpness- and speed-aware", () => {
+  // §0.1.5: power = min(1, (raw·1.5)^exp) × (0.5 + 0.5·min(1, sharp/1.6)).
+  // The firing gate already needs a sharp flip (dot < REVERSAL_DOT), so the
+  // /1.6 spans the whole firing band: a grazing gate-hugger lands weak, a
+  // full snap lands 1.0, and faster tips crack harder at equal sharpness.
+  const p = (tipVel, dot) =>
+    crackPower(Math.max(0, tipVel / 2000 - 1), Math.max(0, 1 - dot), 0.55);
+  assert.ok(p(3000, 0.24) > 0 && p(3000, 0.24) < 1, "grazing gate-hugger lands weak but fires");
+  assert.ok(p(3000, -0.9) > p(3000, 0.24), "a sharper flip cracks harder at equal speed");
+  assert.ok(p(6000, -0.9) > p(2200, -0.9), "a faster tip cracks harder at equal sharpness");
+  assert.equal(p(6000, -1), 1, "a monster lash saturates at 1");
+  assert.equal(p(2000, -1), 0, "at the threshold exactly, power is 0");
+});
+
+test("F11 clear counter — two-state confirm, never a one-click wipe", () => {
+  // NEXT_UPDATE_PLAN H4: "Reset?" arms, "Confirm" fires; an unarmed fire is
+  // a no-op and Esc/cancel disarms. The app wires this state machine to the
+  // pill button + F11 key, so testing it here covers the whole flow.
+  const c = counter.createClear();
+  assert.equal(c.armed, false, "starts disarmed");
+  assert.equal(c.fire(), false, "fire without arming does nothing");
+  assert.equal(c.armed, false, "still disarmed after a no-op fire");
+  c.arm();
+  assert.equal(c.armed, true, "arming flips the state");
+  assert.equal(c.fire(), true, "armed fire clears");
+  assert.equal(c.armed, false, "fire disarms again");
+  c.arm();
+  c.cancel();
+  assert.equal(c.fire(), false, "cancel (Esc / 4s timeout) disarms before fire");
+});
+
+test("clearSession zeroes session counts but preserves lifetime totals", () => {
+  // The reset math itself: session cracks + best streak go to zero, the
+  // all-time stats are untouched by design (F11 clears the counter, not the
+  // player's history).
+  assert.deepEqual(counter.clearSession(137, 12), { crackCount: 0, bestStreak: 0, cleared: true });
+  assert.deepEqual(counter.clearSession(0, 0), { crackCount: 0, bestStreak: 0, cleared: false });
+  assert.equal(counter.clearSession(0, 3).cleared, true);
 });
 
 test("trail ring buffer only keeps TRAIL_MS of samples", () => {

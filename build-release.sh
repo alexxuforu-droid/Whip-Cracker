@@ -7,6 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+echo "==> Generating icons"
+node scripts/gen-icons.mjs
+
 echo "==> Building frontend (dist/)"
 npm run build
 
