@@ -1,6 +1,6 @@
 [package]
 name = "whip-cracker"
-version = "3.5.0"
+version = "5.0.0"
 description = "Whip Cracker — a satisfying cartoony whip overlay"
 authors = ["you"]
 edition = "2021"

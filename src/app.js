@@ -39,6 +39,8 @@
   const quitBtn = document.getElementById("quit-btn");
   const closeBtn = document.getElementById("pill-close");
   const clearBtn = document.getElementById("clear-btn");
+  const practiceBtn = document.getElementById("practice-toggle");
+  const floorBtn = document.getElementById("floor-toggle");
   const statusEl = document.getElementById("pill-status");
   const sessionEl = document.getElementById("pill-session");
 
@@ -48,11 +50,11 @@
   // profile = the whip's physics feel; theme = its material palette. Both
   // survive restarts; the selects below reflect and mutate them live.
   let profileId = "bullwhip";
-  let themeId = "midnight";
+  let themeId = "black";
   let allTime = { cracks: 0, bestStreak: 0 };
   try {
     profileId = localStorage.getItem("whipcracker.profile") || "bullwhip";
-    themeId = localStorage.getItem("whipcracker.theme") || "midnight";
+    themeId = localStorage.getItem("whipcracker.theme") || "black";
     const at = JSON.parse(localStorage.getItem("whipcracker.alltime") || "null");
     if (at && typeof at.cracks === "number") allTime = { cracks: at.cracks, bestStreak: at.bestStreak || 0 };
   } catch (e) {
@@ -75,6 +77,7 @@
   let crackCount = 0;
   let bestStreak = 0;
   let streak = 0;
+  let bestPower = 0; // best crack power this session (v4 quality readout)
   let lastCrackAt = -Infinity;
   let muted = false;
   try {
@@ -102,7 +105,9 @@
 
     const renderSession = () => {
       if (sessionEl) {
-        sessionEl.textContent = `Session ${crackCount} cracks · best streak ×${bestStreak}`;
+        sessionEl.textContent =
+          `Session ${crackCount} cracks · best streak ×${bestStreak}` +
+          (bestPower > 0 ? ` · best crack ${Math.round(bestPower * 100)}%` : "");
       }
     };
 
@@ -118,7 +123,7 @@
       // farewell toast (§F8): the whip salutes the session on the way out
       if (render) {
         render.toast(
-          `Session: ${crackCount} cracks · best streak ×${bestStreak} — the whip salutes you.`
+          `Session: ${crackCount} cracks · best streak ×${bestStreak} — dismissed.`
         );
       }
       if (IS_TAURI) {
@@ -161,7 +166,7 @@
           /* ignore */
         }
         setSoundLabel();
-        setStatus(muted ? "Muted — the whip is disappointed" : "Sound on — the whip is pleased");
+        setStatus(muted ? "Muted — say nothing, hit nothing" : "Sound on — make it count");
       });
     }
     setSoundLabel();
@@ -306,6 +311,32 @@
   whip.setAnchor(ANCHOR.x, ANCHOR.y);
   whip.reset(ANCHOR.x, ANCHOR.y);
 
+  // v5 virtual floor: a low lash lands and kicks up dust. Toggleable,
+  // persisted; sits at 92% of the screen height so idle hang never touches.
+  let floorOn = false;
+  try {
+    floorOn = localStorage.getItem("whipcracker.floor") === "1";
+  } catch (e) {
+    /* storage unavailable — off by default */
+  }
+  const applyFloor = () => {
+    whip.setFloor(floorOn ? window.innerHeight * 0.92 : null);
+  };
+  applyFloor();
+  let lastFloorContactAt = -Infinity;
+  const checkFloorContact = () => {
+    if (!floorOn) return;
+    const tip = whip.points[whip.points.length - 1];
+    const fy = whip.floor;
+    if (fy !== null && tip && tip.y >= fy - 1) {
+      const nowMs = performance.now();
+      if (nowMs - lastFloorContactAt > 220) {
+        lastFloorContactAt = nowMs;
+        render.floorDust(tip.x, fy);
+      }
+    }
+  };
+
   // keyboard crack mode (§D6/F10): hold Space → the handle sweeps a scripted
   // radial arc aimed at the screen centre (engine.sweepPos is the same eased
   // driver the machines use); the tip reversal at the sweep end fires the
@@ -390,15 +421,21 @@
 
   function resize() {
     render.resize(window.innerWidth, window.innerHeight, window.devicePixelRatio || 1);
+    applyFloor(); // the floor tracks the screen height
   }
   window.addEventListener("resize", resize);
   resize();
   updateHover(cursor.x, cursor.y);
 
-  // impact frames: on crack the whip FREEZES for ~100ms (the classic
-  // fighting-game hit-stop) so the comic stamp + burst own the screen — the
-  // sim is not advanced while now < hitStopUntil.
+  // impact frames v2 (v4): on crack the whip FREEZES for ~100ms (the classic
+  // fighting-game hit-stop) so the impact frame owns the screen — the sim is
+  // not advanced while now < hitStopUntil. A PERFECT crack then runs 250ms
+  // of slow-motion (40% time) before time eases back to 1× — the crack
+  // lingers like a film moment.
   let hitStopUntil = 0;
+  let slowmoUntil = 0;
+  const SLOWMO_MS = 250;
+  const SLOWMO_K = 0.4;
 
   // profile + theme selectors (PART B). Swapping the profile rebuilds the
   // engine (segments/length/stiffness differ) and re-anchors it; the theme
@@ -445,14 +482,66 @@
 
   // milestone toasts (§B3): crack-count landmarks fire a deadpan banner
   const MILESTONES = [
-    [10, "10 cracks — the whip is now a percussion instrument"],
-    [25, "25 cracks — your forearm has filed a complaint"],
-    [50, "50 cracks — the whip has unionized"],
-    [100, "100 cracks — air is legally required to break for you"],
-    [250, "250 cracks — the drill sergeant is emotionally invested"],
-    [500, "500 cracks — the whip writes home about you"],
+    [10, "10 cracks — the standard is set. Hold it."],
+    [25, "25 cracks — the wrist knows the work now."],
+    [50, "50 cracks — that's a trained hand."],
+    [100, "100 cracks — the standard hasn't slipped once."],
+    [250, "250 cracks — the sergeant stops counting."],
+    [500, "500 cracks — the work is the habit now."],
   ];
   let nextMilestone = 0;
+
+  // practice mode (v4): one floating ring at a reachable point; a crack
+  // whose tip passes within the ring scores a HIT. Tracks attempts/hits.
+  let practice = false;
+  try {
+    practice = localStorage.getItem("whipcracker.practice") === "1";
+  } catch (e) {
+    /* storage unavailable — off by default */
+  }
+  let practiceStats = { attempts: 0, hits: 0 };
+  const PRACTICE_RING_R = 52;
+  const targetActive = () => !!render.targetNow;
+  const getTarget = () => render.targetNow;
+  const pickPracticeSpot = () => {
+    // a reachable point: mid-screen band, away from the pill (top-right)
+    // and away from the peg (top-left). Whip reach ≈ SEGMENTS × length.
+    const reach = 14 * 42 * 0.9;
+    const cx = Math.max(ANCHOR.x, window.innerWidth / 2);
+    const cy = window.innerHeight / 2.6;
+    const ang = Math.random() * Math.PI * 2;
+    const dist = reach * (0.5 + Math.random() * 0.4);
+    return {
+      x: Math.max(90, Math.min(window.innerWidth - 90, cx + Math.cos(ang) * dist * 0.7)),
+      y: Math.max(90, Math.min(window.innerHeight - 90, cy + Math.sin(ang) * dist * 0.45)),
+    };
+  };
+  const spawnTarget = () => {
+    if (!practice) return;
+    const s = pickPracticeSpot();
+    render.setTarget(s.x, s.y, PRACTICE_RING_R);
+  };
+  const setPractice = (on) => {
+    practice = on;
+    try {
+      localStorage.setItem("whipcracker.practice", on ? "1" : "0");
+    } catch (e) {
+      /* ignore */
+    }
+    if (on) spawnTarget();
+    else render.clearTarget();
+    if (practiceBtn) {
+      practiceBtn.setAttribute("aria-pressed", String(on));
+      practiceBtn.textContent = on ? "Practice: On" : "Practice: Off";
+    }
+    if (IS_TAURI && window.__TAURI__.event) {
+      window.__TAURI__.event.emit("practice", { enabled: on });
+    }
+    const acc = practiceStats.attempts
+      ? Math.round((practiceStats.hits / practiceStats.attempts) * 100)
+      : 0;
+    setStatus(on ? `Practice on — accuracy ${acc}%` : "Practice off");
+  };
 
   function onCrack(ev) {
     const nowMs = performance.now();
@@ -462,9 +551,27 @@
     crackCount += 1;
     allTime.cracks += 1;
     if (streak > allTime.bestStreak) allTime.bestStreak = streak;
+    if (ev.power > bestPower) bestPower = ev.power;
     savePrefs();
-    hitStopUntil = nowMs + 100; // freeze the whip for the impact frame
+    // impact frame v2: freeze, then quality tag; PERFECT adds slow-mo
+    const grade = WhipCracker.crackQuality(ev.power);
+    hitStopUntil = nowMs + 100;
+    if (grade === "PERFECT") slowmoUntil = nowMs + 100 + SLOWMO_MS;
     render.impact(ev.x, ev.y, ev.vx, ev.vy, ev.tipVelocity, ev.power);
+    render.setQuality(grade, ev.x, ev.y);
+    // practice scoring: does the crack (or its trail) pass the ring?
+    if (practice && targetActive()) {
+      practiceStats.attempts += 1;
+      const ring = getTarget();
+      if (WhipCracker.ringHit(ring, ev, whip.trail, nowMs)) {
+        practiceStats.hits += 1;
+        render.breakTarget();
+        setTimeout(spawnTarget, 600);
+        setStatus(`HIT — ${Math.round((practiceStats.hits / practiceStats.attempts) * 100)}% accuracy`);
+      } else {
+        setStatus("MISS — the ring holds");
+      }
+    }
     if (!muted) sfx.crack(ev.power);
     // speak the line (tiered by streak) AND show it as a subtitle, so it
     // always lands. Muted = full silence: no voice, no subtitle either
@@ -486,11 +593,23 @@
   }
 
   function loop(ts) {
-    const dtMs = Math.min(100, ts - lastTs);
+    const rawDtMs = Math.min(100, ts - lastTs);
     lastTs = ts;
+    const nowMs = performance.now();
+    // slow-mo (v4): after a PERFECT crack's hit-stop, time runs at 40% for
+    // SLOWMO_MS, eased back to 1× over the last 80ms. The sim slows; the
+    // VFX keep real-time decays (they're born/dur-based) so the moment
+    // reads as time itself dragging — not everything going muddy.
+    let timeK = 1;
+    if (nowMs < slowmoUntil) {
+      const left = slowmoUntil - nowMs;
+      const ease = Math.min(1, left / 80); // 1 deep in slow-mo → 0 at exit
+      timeK = 1 - (1 - SLOWMO_K) * ease;
+    }
+    const dtMs = rawDtMs * timeK;
     const dt = dtMs / 1000;
     // impact frame: while the whip is frozen, hold its exact pose (no sway,
-    // no sim advance) and let the stamp + burst VFX do the talking.
+    // no sim advance) and let the impact frame VFX do the talking.
     const frozen = ts < hitStopUntil;
     if (!frozen) {
       // idle pendulum sway (§B2) — the anchor drifts on a slow lazy arc while
@@ -517,6 +636,7 @@
       const crack = whip.step(dt, hx, hy);
       if (crack) onCrack(crack);
       if (dragging && !muted) sfx.swish(whip.tipVelocity, streak);
+      checkFloorContact();
     }
     render.draw(whip, dtMs);
     requestAnimationFrame(loop);
@@ -525,6 +645,46 @@
 
   wirePill();
   renderLifetime();
+
+  // practice toggle (v4): the button only exists in the overlay window (the
+  // pill mirrors the state through the event bus like every other toggle).
+  if (practiceBtn) {
+    practiceBtn.setAttribute("aria-pressed", String(practice));
+    practiceBtn.textContent = practice ? "Practice: On" : "Practice: Off";
+    practiceBtn.addEventListener("click", () => setPractice(!practice));
+  }
+  // floor toggle (v5): low lashes physically land.
+  if (floorBtn) {
+    floorBtn.setAttribute("aria-pressed", String(floorOn));
+    floorBtn.textContent = floorOn ? "Floor: On" : "Floor: Off";
+    floorBtn.addEventListener("click", () => {
+      floorOn = !floorOn;
+      try {
+        localStorage.setItem("whipcracker.floor", floorOn ? "1" : "0");
+      } catch (e) {
+        /* ignore */
+      }
+      applyFloor();
+      floorBtn.setAttribute("aria-pressed", String(floorOn));
+      floorBtn.textContent = floorOn ? "Floor: On" : "Floor: Off";
+      setStatus(floorOn ? "Floor on — low lashes land" : "Floor off");
+      if (IS_TAURI && window.__TAURI__.event) {
+        window.__TAURI__.event.emit("floor", { enabled: floorOn });
+      }
+    });
+  }
+  if (IS_TAURI && window.__TAURI__.event) {
+    window.__TAURI__.event.listen("practice", (e) => {
+      if (e.payload && typeof e.payload.enabled === "boolean" && practice !== e.payload.enabled) {
+        setPractice(e.payload.enabled);
+        if (practiceBtn) {
+          practiceBtn.setAttribute("aria-pressed", String(practice));
+          practiceBtn.textContent = practice ? "Practice: On" : "Practice: Off";
+        }
+      }
+    });
+  }
+  if (practice) spawnTarget();
 
   // tuning hook for playtesting (§7): lets you poke the engine from the
   // console without touching render/input code. Getters so a profile swap

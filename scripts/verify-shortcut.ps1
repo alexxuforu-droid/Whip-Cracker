@@ -2,9 +2,6 @@
 $ErrorActionPreference = "Continue"
 
 $lnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Whip Cracker.lnk"
-if (-not $lnk -or -not (Test-Path $lnk)) {
-    $lnk = "C:\Users\Admin\Desktop\Whip Cracker.lnk"
-}
 
 if (Test-Path $lnk) {
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)

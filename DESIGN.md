@@ -3,7 +3,7 @@
 This file records the deliberate design choices that the governing standards
 require to be **stated, not assumed**:
 
-- **Standard A** — `STANDARDS (1).md` (development standards, workspace root)
+- **Standard A** — `docs/standards/STANDARDS.md` (development standards, workspace root)
 - **Standard B** — `reforge/no-slop-standard.md` (Windows 11 / Fluent detail spec)
 
 ## Palette
@@ -20,8 +20,8 @@ the desktop behind it is the background.
 ## Theme behavior
 
 - The overlay follows no OS theme (it is content over the desktop); the four
-  material themes (Midnight / Ember / Frost / Toxic) are user-chosen and
-  persisted in localStorage.
+  leather material themes (Black Saddle / Oiled Tan / Oxblood / Steel & Smoke)
+  are user-chosen and persisted in localStorage.
 - Reduced motion (OS setting) drops the pill transitions and the glow pulse
   (see the `prefers-reduced-motion` block in `styles.css`).
 
@@ -34,6 +34,13 @@ errors surface as a pill status line, never a silent console error.
 
 **No third-party assets.** The whip model, VFX and audio are all procedural or
 synthesized (canvas + Web Audio + speechSynthesis). Nothing leaves the machine.
+
+## Physics
+
+- v5 physics is rate-invariant by construction: damping/bend/solver are
+  exponential in real dt. The canonical tunables are expressed per 60Hz
+  reference frame (the shipped values ARE the 60Hz feel), and the rate-parity
+  tests lock identical behavior at 60/120/144Hz.
 
 ## Persistence
 

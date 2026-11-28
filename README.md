@@ -1,8 +1,9 @@
 # Whip Cracker
 
-A menacing desktop whip overlay: **grab the handle, swing it like a whip, and
+A realistic desktop whip overlay: **grab the handle, swing it like a whip, and
 CRACK.** Full-screen, transparent, always-on-top. Every crack fires real VFX
-and SFX — and a drill sergeant yells at you to do better.
+and SFX — graded WEAK/CLEAN/PERFECT, with slow-motion on a perfect snap — and
+a drill sergeant holds you to the standard.
 
 Built from a real Verlet whip chain with the **shared 3-zone physics model**
 (rigid stock → tapered mid → limber cracker) and **direction-reversal crack
@@ -12,8 +13,10 @@ for real, and a slow drag can *never* fire it.
 
 ---
 
-**3.0.0 — the final release.** Everything below is finished; no more updates
-are planned for this app.
+**5.0.0 — the physics overhaul.** Rate-invariant core (identical play at
+60/120/144Hz), real mass distribution, aerodynamic drag, wave-energy crack
+power, adaptive cooldown, a virtual floor, and the new stock-less Signal
+Whip profile.
 
 ---
 
@@ -30,17 +33,23 @@ Double-click **Whip Cracker** on the desktop to launch.
 
 ## How to play
 
-1. The whip hangs from a wooden peg (top-left). A subtle glow marks the grip.
+1. The whip hangs from an iron wall hook (top-left). A subtle glow marks the
+   grip.
 2. **Click and hold the grip**, then flick — swing fast and stop (or reverse)
    abruptly. That's a crack.
-3. The counter pill (top-right) shows your crack count and **streak**
-   (consecutive cracks within 1.2s chain a streak multiplier).
-4. **The longer your streak, the angrier the voice gets** — three escalation
-   tiers from barks to full unhinged.
-5. The pill has the **pass-through toggle** (let mouse events pass to your
-   desktop), **Sound**, **Reset?** (clears the session counter — press again to
-   confirm, or hit **F11**; Esc/4s disarms, and it mirrors to both windows)
-   and **Quit**. **Esc** quits from either window. **Space** cracks from the
+3. Every crack grades **WEAK / CLEAN / PERFECT** at the crack point; a
+   PERFECT snap runs 250ms of slow-motion after the freeze frame.
+4. The counter pill (top-right) shows your crack count, **streak**
+   (consecutive cracks within 1.2s chain a streak multiplier) and your best
+   crack power.
+5. **The longer your streak, the colder the voice gets** — three escalation
+   tiers from sharp barks to ice-cold clipped commands.
+6. The pill has the **pass-through toggle** (let mouse events pass to your
+   desktop), **Sound**, **Practice** (spawns a target ring — lash the tip
+   through it for accuracy practice), **Floor** (low lashes land and kick up
+   dust), **Reset?** (clears the session counter — press again to confirm,
+   or hit **F11**; Esc/4s disarms, and it mirrors to both windows) and
+   **Quit**. **Esc** quits from either window. **Space** cracks from the
    keyboard (hold to sweep).
 
 ## Quick start (dev)
@@ -53,44 +62,66 @@ bash build-release.sh    # production exe + desktop shortcut
 bash build-release.sh --installer   # + NSIS installer (shortcut via hooks.nsh)
 ```
 
-## Physics (shared canonical model, §0)
+## Physics (v5 — rate-invariant + real mass + aerodynamics)
 
-- **Verlet chain** — 14 segments, 14 solver iterations, damped 0.955.
-- **3-zone bend constraint** — stock (0–25%) is near-rigid so the handle end
-  never flops; the limber tail (70–100%) is what lashes and cracks.
-- **Classic per-frame core** — damping, gravity and the 3-zone bend run once
-  per frame at the display rate: the recipe both projects shipped at 1.0 and
-  kept after the v2 fixed-timestep experiment (substeps, tip-weighted air
-  drag, tip mass, traveling kink) was reverted in playtest — it made the whip
-  feel like a steel rod with a noodle tail. Cracks carry a **power** metric
-  that scales VFX/audio.
-- **Crack = wavefront reversal + amplification** — the tip must flip ~75°+
-  against its own motion history AND outrun the handle by 1.6×. A steady
-  high-speed drag moves tip ≈ handle and can never trip it.
-- **Wind-up gate** — the handle must travel `MIN_WINDUP` px before a crack is
-  allowed (no twitchy jerks). **Cooldown** 380ms prevents double-fire.
-- The whip starts in a straight hang (never the collapsed-dot accordion state).
-- **Three whip profiles** — Classic Bullwhip (the canonical spec), Snakewhip
-  (short, limber, fast snaps) and Stockwhip (long rigid stock, hard cracks).
-  Swap live from the pill.
-- **Feel pass (v3, shared canonical §0.1)** — three measured upgrades on top of
-  the classic core, all shipped as canonical keys in both projects:
-  - **Grip torque** (`BEND_LAG_K`/`BEND_LAG_MS`) — on a handle direction
-    reversal the whole whip keeps its curve for a few ms, so the coil
-    survives the turn (+23% coil retention in probes) instead of folding
-    flat. Frame-rate dependent like the classic core — by design.
-  - **Tail droop** (`SETTLE_MIN`/`TAIL_DROOP_K`) — while the hand is still,
-    the limber tail's bend relaxes so the cracker falls into a natural hang
-    (19° at rest after a flick vs 0.1° before); the stock stays rigid (0.1°).
-  - **Power sharpness** (`crackPower(raw, sharp, CRACK_POWER_EXP)`) — crack
-    power is monotonic in both reversal sharpness (sharp = 1 − dot(wavefront,
-    current)) and tip speed, so hard cracks hit harder VFX/audio.
-  - A proposed traveling-wave overshoot knob was probed and dropped: the wave
-    already emerges naturally from momentum + distance constraints, so
-    shipping the knob would have been a no-op. Locked in by a regression test
-    instead.
+- **Rate-invariant core** — damping, bend stiffness and the solver budget
+  are exponential in real dt (`damp = DAMPING^(60·dt)`), so the whip plays
+  identically at 60/120/144Hz. Pre-v5, the identical physical lash cracked
+  at 60Hz, cracked weaker at 120Hz, and FAILED at 144Hz (per-frame damping
+  leaked energy 2.4× faster at 144). Locked in by rate-parity tests.
+- **Real mass distribution** — per-point mass falls along the whip (stock
+  1.0 → cracker 0.2), matching a real bullwhip's ~10× linear-density drop.
+- **Aerodynamics** — quadratic air drag scaled by area/mass: the thin
+  cracker drags hard at lash speed (shapes the loop, kills runaway spikes)
+  while the dense stock barely notices; below true lash speed the whip
+  moves through still air freely.
+- **Crack detection v5** — the proven reversal+amplification gates, plus:
+  - **Lash-phase guard** — a crack only fires when the hand is slow or
+    reversing (the END of a lash), never mid-swing.
+  - **Wave-energy power** — power derives from the arriving kink (tail-zone
+    fold) × tip speed; a hard loop slammed shut cracks harder.
+  - **Adaptive cooldown** — beyond the flat 380ms, the stock must re-flatten
+    (loop readiness) before the next crack: the whip physically reloads.
+- **Virtual floor** — toggleable: a low lash lands with soft restitution +
+  friction and kicks up dust at 92% screen height.
+- **Four whip profiles** — Classic Bullwhip / Snakewhip / Stockwhip /
+  **Signal Whip (new)**: stock-less, all-limber, thinnest cracker — possible
+  for the first time with the v5 mass + drag systems.
 
-## v3.0 what's new (THE FINAL RELEASE)
+## v4.0 what's new (THE REALISM OVERHAUL)
+
+- **Realistic rendering (model v3)** — the whip is now a filled tapered
+  silhouette (true volume, not stacked strokes): one unified key light
+  (upper-left), polished sheen on the rigid stock falling to matte on the
+  limber tail, seeded worn patina, a spiral-wrapped leather grip with steel
+  ferrule and keeper loop, a frayed 5-strand cracker, and an iron wall-hook
+  mount. The trail is air now: near-invisible below 1200 px/s, a thin tear
+  only near crack speed. The always-on glow is gone.
+- **Impact frames v2** — the comic stamps (WHAP! KA-POW!) are gone. A crack
+  is a miniature sonic boom: a 2-frame air-tear glint, a thin refraction
+  ring, a whisper of dust and dark cracker-fibre motes, a kick-back recoil
+  and a subtle vignette. **PERFECT cracks run 250ms of slow-motion** after
+  the 100ms hit-stop.
+- **Crack quality readout** — every crack grades **WEAK / CLEAN / PERFECT**
+  (typographic tag at the crack point; best crack % in the pill footer).
+- **Better crack detection** — windowed peak tip speed (identical swings
+  now score identically), jitter-smoothed reversal direction, and a wind-up
+  bonus (longer arc = more stored energy, up to +12%).
+- **Audio realism** — a pressure-clap transient layer, a 380ms outdoor
+  reverb tail (generated impulse, still zero assets), a velocity-matched
+  swish, and a body thump gated to power ≥ 0.8.
+- **The voice v2** — the drill sergeant stays, but the escalation is now
+  workmanlike NCO authority: colder and shorter as the streak climbs, pitch
+  DROPS with the tier (deep = authority), every line about the standard and
+  the work. No unhinged screaming, no weird lines. Content-regression-tested
+  so they never come back.
+- **Target practice mode** — a floating ring spawns at a reachable point;
+  lash the tip through it to score. HITs shatter the ring and re-spawn it;
+  accuracy % is tracked in the pill.
+- **Realistic leather themes** — Black Saddle / Oiled Tan / Oxblood / Steel
+  & Smoke.
+
+## v3.0 what's new (the previous release)
 
 - **Model overhaul v2.2** — 7-strand braid volume (1 core + 6 helices, lit/dim
   per-point shading), procedural leather weave cross-hatch, fold creases at
@@ -118,19 +149,22 @@ bash build-release.sh --installer   # + NSIS installer (shortcut via hooks.nsh)
 
 ## The voice
 
-Angry drill sergeant, three escalation tiers by streak, pitch and rate climb
-with the rage (0.6 → 1.05). TTS is hardened for WebView2: voice preload,
-gesture kickstart, keepalive, resume-before-speak, and every line also flashes
-as a subtitle so the abuse always lands.
+Drill sergeant, three escalation tiers by streak. The escalation is
+INTENSITY, not volume: the lines get shorter and colder as the streak climbs
+and the pitch DROPS with the tier (a deep voice reads as authority). TTS is
+hardened for WebView2: voice preload, gesture kickstart, keepalive,
+resume-before-speak, and every line also shows as a cinematic letterspaced
+subtitle so it always lands.
 
-## Rendering (model v2)
+## Rendering (model v3)
 
-9-pass model: outline → body taper → bend-aware cylinder shading → motion-
-scrolled strand braid → grip hardware (pommel, stitched banding, steel
-ferrule) → profile-scaled cracker tuft → white-hot glow → velocity-stretched
-trail + leading head. Impact VFX: snap-line streak, white-hot flash, stretched
-shockwave, dust puff, embers + a kick-back recoil and a screen-edge vignette
-pulse — all power-scaled by how hard the crack was.
+Filled tapered silhouette with mitered outline edges → unified key-light
+shading (lit band + core shadow, fold-strain aware) → seeded worn patina →
+helical braid strands clipped inside the body → spiral-wrapped grip, steel
+ferrule with machined glint, keeper lace, braided wrist loop, pommel → frayed
+5-strand cracker → realistic air trail. Impact VFX: faint tear-line glint,
+2-frame air-tear flash, thin refraction ring, dust whisper, cracker-fibre
+motes, kick-back recoil, edge vignette, and the impact-frame freeze.
 
 ## Design
 
@@ -140,14 +174,24 @@ model, no third-party assets) are stated in [DESIGN.md](DESIGN.md).
 ## Tests
 
 ```bash
-npm test   # 21 deterministic engine tests (node --test):
-           # kinematic handle, idle rest, release ease, grab hit-zone,
-           # constraint integrity, 3-zone bend (stock rigid / tail droops),
-           # reversal crack, wind-up gate, rising edge, cooldown,
-           # steady-drag never cracks, stock tunables crack, trail pruning,
-           # feel pass: shipped-tunables droop, traveling-wave regression,
-           # grip-lag coil retention, power sharpness monotonicity,
-           # profile parity, F11 clear-counter two-state confirm + reset math
+npm test   # 34 deterministic engine tests (node --test):
+            # kinematic handle, idle rest, release ease, grab hit-zone,
+            # constraint integrity, 3-zone bend (stock rigid / tail droops),
+            # reversal crack, wind-up gate, rising edge, cooldown,
+            # steady-drag never cracks, stock tunables crack, trail pruning,
+            # feel pass: shipped-tunables droop, traveling-wave regression,
+            # grip-lag coil retention, power sharpness monotonicity,
+            # profile parity, F11 clear-counter two-state confirm + reset math
+            # v4: voice-bank content regression (banned phrases stay banned),
+            #     crack-quality buckets, power stability across identical
+#     swings, wind-up bonus monotonicity, ring-hit math, slow-mo
+#     time curve
+#     v5: rate invariance (lash cracks at 60/120/144Hz, power band,
+#     droop parity, steady-drag silence at all rates), virtual
+#     floor bounce/tunnel tests, wave-energy kink measurement,
+#     loop-readiness reload, four-profile family, canonical v5 table
+            #     swings, wind-up bonus monotonicity, ring-hit math, slow-mo
+            #     time curve
 ```
 
 ## Code structure

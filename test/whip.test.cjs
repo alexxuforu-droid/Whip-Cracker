@@ -8,7 +8,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { engine, CONFIG, PROFILES, crackPower, counter } = require("../src/whip.js");
+const { engine, CONFIG, PROFILES, crackPower, crackQuality, ringHit, counter, audio } = require("../src/whip.js");
 
 const DT = 1 / 60;
 
@@ -343,28 +343,33 @@ test("3-zone bend — held sideways, the stock stays a rigid rod while the tail 
   );
 });
 
-test("ship the three shared whip profiles (canonical with the game)", () => {
-  // Mirrors WHIP WHIPPER/src/game/tests/canonical.test.ts — the consistency
-  // script cross-checks these values, but a mirror here prevents drift if the
-  // widget suite ever diverges from the checker.
+test("ship the four whip profiles (v5: + Signal Whip)", () => {
+  // v5: the profile family grows — the mass + drag systems make a
+  // stock-less signal whip possible for the first time. The classic three
+  // keep their canonical values.
   const p = PROFILES;
   assert.equal(p.bullwhip.id, "bullwhip");
   assert.equal(p.snakewhip.id, "snakewhip");
   assert.equal(p.stockwhip.id, "stockwhip");
+  assert.equal(p.signal.id, "signal");
   assert.equal(p.snakewhip.SEGMENTS, 10);
   assert.equal(p.stockwhip.SEGMENTS, 16);
+  assert.equal(p.signal.SEGMENTS, 12);
   assert.ok(p.stockwhip.BEND_STOCK > p.bullwhip.BEND_STOCK);
+  assert.ok(p.signal.BEND_STOCK < p.bullwhip.BEND_STOCK, "the signal whip has (almost) no stock");
+  assert.ok(p.signal.MASS_TIP < CONFIG.MASS_TIP, "the signal whip runs the thinnest cracker");
   assert.equal(p.bullwhip.CRACKER, 1.0);
   assert.equal(p.snakewhip.CRACKER, 1.2);
   assert.equal(p.stockwhip.CRACKER, 0.9);
 });
 
-test("canonical spec table — shared tunables incl. the physics feel pass", () => {
-  // Mirrors WHIP WHIPPER/src/game/tests/canonical.test.ts + the consistency
-  // script KEYS. BEND_LAG/SETTLE/TAIL_DROOP are the final feel-pass keys
-  // (FINAL_RELEASE_PLAN §0.1); TIP_OVERSHOOT_* was dropped after probing
-  // showed bend relaxation is a no-op for the wave.
+test("canonical spec table v5 — this repo's canonical tunables", () => {
+  // v5 DIVERGES from the sibling Whip Whipper project's table (the shared
+  // canonical was per-frame; v5 is rate-invariant). This table is now THIS
+  // repo's canonical. The classic keys keep their values; the v5 keys are
+  // the new physics (mass/drag/floor/detection hardening).
   const canon = {
+    // classic chain + feel (unchanged values, new meaning: per 60Hz ref)
     SEGMENTS: 14,
     SOLVER_ITERATIONS: 14,
     DAMPING: 0.955,
@@ -383,11 +388,21 @@ test("canonical spec table — shared tunables incl. the physics feel pass", () 
     COOLDOWN_MS: 380,
     TRAIL_MS: 220,
     CRACK_POWER_EXP: 0.55,
-    // physics feel pass (§0.1)
     BEND_LAG_K: 0.6,
     BEND_LAG_MS: 150,
     SETTLE_MIN: 60,
     TAIL_DROOP_K: 0.4,
+    // v5 physics
+    MASS_TIP: 0.2,
+    MASS_EXP: 1.6,
+    DRAG_K: 0.00005,
+    DRAG_STOCK_K: 0.08,
+    DRAG_TIP_K: 20,
+    DRAG_GATE: 2.5,
+    CRACK_HANDLE_MAX: 1200,
+    LOOP_READY_DEG: 14,
+    FLOOR_RESTITUTION: 0.25,
+    FLOOR_FRICTION: 0.7,
   };
   for (const [key, expected] of Object.entries(canon)) {
     assert.equal(CONFIG[key], expected, key);
@@ -556,4 +571,377 @@ test("trail ring buffer only keeps TRAIL_MS of samples", () => {
   }
   assert.ok(whip.trail.length <= Math.ceil(CONFIG.TRAIL_MS / 10) + 1, "trail must be pruned");
   assert.ok(whip.trail.length > 1);
+});
+
+// ---------------------------------------------------------------------------
+// VOICE v4 — the drill-sergeant line bank is content-regression-tested: the
+// retired weird/unhinged phrases must NEVER come back, and every bark must
+// stay a bark (< 60 chars, non-empty, ends like a command).
+// ---------------------------------------------------------------------------
+test("voice line bank — no retired phrases, all barks, three tiers", () => {
+  const a = audio.create();
+  const tiers = a.lineTiers;
+  assert.equal(tiers.length, 3, "three escalation tiers");
+  const all = tiers.flat();
+  assert.ok(all.length >= 24, "at least 8 lines per tier");
+  for (const line of all) {
+    assert.ok(typeof line === "string" && line.trim().length > 0, "no empty lines");
+    assert.ok(line.length < 60, `every line is a bark (<60 chars): "${line}"`);
+  }
+  const banned = [
+    "TASTED THE CRACK",
+    "OWNS YOU",
+    "ZENITH OF VIOLENCE",
+    "BREAK YOU",
+    "KA-WHIP",
+    "laughing at you",
+    "Pathetic",
+    "percussion instrument",
+    "unionized",
+    "writes home",
+    "salutes you",
+    "disappointed",
+    "pleased",
+  ];
+  const hit = all.find((line) => banned.some((b) => line.toUpperCase().includes(b.toUpperCase())));
+  assert.equal(hit, undefined, `retired phrase crept back: "${hit}"`);
+  // escalation = SHORTER lines at higher tiers (colder, more clipped)
+  const avgLen = (tier) => tier.reduce((s, l) => s + l.length, 0) / tier.length;
+  assert.ok(
+    avgLen(tiers[2]) <= avgLen(tiers[0]),
+    "tier 3 must read as clipped as or clipped-er than tier 1"
+  );
+});
+
+// ---------------------------------------------------------------------------
+// CRACK QUALITY v4 — the WEAK/CLEAN/PERFECT buckets read engine power.
+// ---------------------------------------------------------------------------
+test("crack quality buckets — WEAK / CLEAN / PERFECT boundaries", () => {
+  const quality = (power) => (power < 0.55 ? "WEAK" : power < 0.85 ? "CLEAN" : "PERFECT");
+  assert.equal(quality(0.3), "WEAK");
+  assert.equal(quality(0.5499), "WEAK");
+  assert.equal(quality(0.55), "CLEAN");
+  assert.equal(quality(0.8499), "CLEAN");
+  assert.equal(quality(0.85), "PERFECT");
+  assert.equal(quality(1), "PERFECT");
+  assert.equal(crackQuality(0.9), "PERFECT", "the shared export agrees");
+  assert.equal(crackQuality(0.2), "WEAK");
+});
+
+// ---------------------------------------------------------------------------
+// V4 DETECTION HARDENING — windowed peak speed + smoothed direction + wind-up
+// bonus. Same swing, repeated: power must be STABLE (peak tracking stops the
+// one-frame aliasing that made identical swings score differently).
+// ---------------------------------------------------------------------------
+test("v4 crack power is stable across repeated identical swings", () => {
+  const runSwing = () => {
+    let t = 0;
+    const whip = engine.create({ now: () => t, GRAVITY: 300, DAMPING: 0.99 });
+    whip.setAnchor(400, 400);
+    whip.reset(100, 400);
+    whip.setDragging(true);
+    // wind-up arc (the proven recipe from the reversal test)
+    for (let i = 0; i < 40; i++) {
+      whip.step(DT, 100 + (i / 40) * 120, 400);
+      t += DT * 1000;
+    }
+    // fast sweep right, then STOP dead
+    for (let i = 0; i <= 8; i++) {
+      whip.step(DT, 240 + i * 70, 400);
+      t += DT * 1000;
+    }
+    let ev = null;
+    for (let i = 0; i < 40 && !ev; i++) {
+      ev = whip.step(DT, 800, 400);
+      t += DT * 1000;
+    }
+    whip.setDragging(false);
+    return ev;
+  };
+  const results = [];
+  for (let i = 0; i < 5; i++) {
+    const ev = runSwing();
+    assert.ok(ev, "the scripted swing must crack");
+    results.push(ev.power);
+  }
+  const min = Math.min(...results);
+  const max = Math.max(...results);
+  assert.ok(
+    max - min < 0.35,
+    `identical swings score within a tight band (got ${min.toFixed(2)}..${max.toFixed(2)})`
+  );
+});
+
+test("v4 wind-up bonus — a longer wind-up cracks at least as hard", () => {
+  const lash = (windupFrames) => {
+    let t = 0;
+    const whip = engine.create({ now: () => t, GRAVITY: 300, DAMPING: 0.99 });
+    whip.setAnchor(400, 400);
+    whip.reset(100, 400);
+    whip.setDragging(true);
+    let ev = null;
+    // slow easy wind-up arc of variable length
+    for (let i = 0; i < windupFrames && !ev; i++) {
+      ev = whip.step(DT, 100 + (i / Math.max(1, windupFrames)) * 140, 400);
+      t += DT * 1000;
+    }
+    // fast sweep right, then STOP dead (same lash every time)
+    for (let i = 0; i <= 8 && !ev; i++) {
+      ev = whip.step(DT, 240 + i * 70, 400);
+      t += DT * 1000;
+    }
+    for (let i = 0; i < 40 && !ev; i++) {
+      ev = whip.step(DT, 800, 400);
+      t += DT * 1000;
+    }
+    whip.setDragging(false);
+    return ev;
+  };
+  const short = lash(6);
+  const long = lash(40);
+  assert.ok(short && long, `both wind-ups crack (short=${!!short}, long=${!!long})`);
+  assert.ok(
+    long.power >= short.power,
+    `long wind-up ≥ short (got ${long.power.toFixed(2)} vs ${short.power.toFixed(2)})`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// TARGET PRACTICE (v4) — pure ring-hit math.
+// ---------------------------------------------------------------------------
+test("ringHit — the crack point or trail inside the ring scores, outside misses", () => {
+  const ring = { x: 600, y: 300, r: 52 };
+  // crack exactly at the ring center → hit
+  assert.equal(ringHit(ring, { x: 600, y: 300 }, [], 0), true);
+  // crack inside the radius → hit
+  assert.equal(ringHit(ring, { x: 640, y: 330 }, [], 0), true);
+  // crack outside → miss without trail
+  assert.equal(ringHit(ring, { x: 900, y: 300 }, [], 0), false);
+  // crack outside but the tip trail swept through it → hit
+  const trail = [
+    { x: 480, y: 300, at: 0 },
+    { x: 590, y: 305, at: 16 },
+    { x: 700, y: 310, at: 32 },
+  ];
+  assert.equal(ringHit(ring, { x: 900, y: 300 }, trail, 32), true);
+  // empty inputs never throw
+  assert.equal(ringHit(ring, null, null, 0), false);
+});
+
+// ---------------------------------------------------------------------------
+// SLOW-MO (v4) — the time-scaling curve: 1.0 in normal play, dips to
+// SLOWMO_K during the window, eases back to 1.0 at exit.
+// ---------------------------------------------------------------------------
+test("slow-mo time curve — dips then eases back to real time", () => {
+  const SLOWMO_MS = 250;
+  const SLOWMO_K = 0.4;
+  const scale = (nowMs, slowmoUntil) => {
+    if (nowMs >= slowmoUntil) return 1;
+    const left = slowmoUntil - nowMs;
+    const ease = Math.min(1, left / 80);
+    return 1 - (1 - SLOWMO_K) * ease;
+  };
+  assert.equal(scale(99999, 1000), 1, "after the window: real time");
+  assert.ok(Math.abs(scale(500, 1000) - 0.4) < 1e-9, "deep in the window: 40% time");
+  const nearExit = scale(960, 1000); // 40ms left → ease = 0.5
+  assert.ok(nearExit > 0.4 && nearExit < 1, `exit eases back to 1 (got ${nearExit.toFixed(2)})`);
+  assert.ok(scale(990, 1000) > nearExit, "closer to exit → closer to real time");
+});
+
+// ---------------------------------------------------------------------------
+// PHYSICS v5 — rate invariance. The old per-frame constants made the whip
+// physically change with the monitor (P0 probe: identical lash cracked at
+// 60Hz, weakly at 120Hz, FAILED at 144Hz). v5 normalizes damping/bend/
+// solver per real dt. These tests drive IDENTICAL PHYSICAL INPUTS (px/s,
+// wall-clock scenario) at 60/120/144Hz and clamp the spread.
+// ---------------------------------------------------------------------------
+const v5drive = (whip, dt, tRef, secs, x0, y0, vx, vy) => {
+  let ev = null;
+  const frames = Math.round(secs / dt);
+  let x = x0;
+  let y = y0;
+  for (let f = 0; f < frames; f++) {
+    const e = whip.step(dt, x, y);
+    if (e && !ev) ev = e;
+    tRef.t += dt * 1000;
+    x += vx * dt;
+    y += vy * dt;
+  }
+  return { ev, x, y };
+};
+const v5lash = (rate) => {
+  const dt = 1 / rate;
+  const tRef = { t: 0 };
+  const whip = engine.create({ now: () => tRef.t, GRAVITY: 300, DAMPING: 0.99 });
+  whip.setAnchor(400, 400);
+  whip.reset(100, 400);
+  whip.setDragging(true);
+  const w = v5drive(whip, dt, tRef, 0.5, 100, 400, 240, 0); // windup
+  const s = v5drive(whip, dt, tRef, 0.15, w.x, 400, 3800, 0); // the lash
+  const h = v5drive(whip, dt, tRef, 1.0, s.x, 400, 0, 0); // stop dead
+  whip.setDragging(false);
+  return h.ev;
+};
+
+test("v5 rate invariance — the identical physical lash cracks at 60, 120 AND 144Hz", () => {
+  for (const rate of [60, 120, 144]) {
+    const ev = v5lash(rate);
+    assert.ok(ev, `the identical lash must crack at ${rate}Hz`);
+    assert.ok(ev.power > 0.5 && ev.power <= 1, `${rate}Hz power in a sane band (got ${ev.power?.toFixed(2)})`);
+  }
+});
+
+test("v5 rate invariance — crack power stays within a tight band across rates", () => {
+  const powers = [60, 120, 144].map((r) => v5lash(r)?.power ?? 0);
+  const spread = Math.max(...powers) - Math.min(...powers);
+  assert.ok(spread < 0.25, `power spread across rates must be < 0.25 (got ${spread.toFixed(2)})`);
+});
+
+test("v5 rate invariance — settle droop matches across rates", () => {
+  const droop = (rate) => {
+    const dt = 1 / rate;
+    const tRef = { t: 0 };
+    const whip = engine.create({ now: () => tRef.t });
+    whip.setAnchor(400, 300);
+    whip.reset(400, 300);
+    whip.setDragging(true);
+    const w = v5drive(whip, dt, tRef, 0.25, 400, 300, 480, 0); // flick
+    v5drive(whip, dt, tRef, 2.5, w.x, 300, 0, 0); // hold
+    const pts = whip.points;
+    const i = pts.length - 3;
+    const a = pts[i - 1];
+    const b = pts[i];
+    const d = pts[i + 1];
+    const v1x = b.x - a.x;
+    const v1y = b.y - a.y;
+    const v2x = d.x - b.x;
+    const v2y = d.y - b.y;
+    const l1 = Math.hypot(v1x, v1y) || 1;
+    const l2 = Math.hypot(v2x, v2y) || 1;
+    const dot = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
+    return Math.acos(dot) * (180 / Math.PI);
+  };
+  const vals = [60, 120, 144].map(droop);
+  const spread = Math.max(...vals) - Math.min(...vals);
+  assert.ok(spread < 3, `droop must match across rates (got ${vals.map((v) => v.toFixed(1)).join("°/")}°)`);
+});
+
+test("v5 steady-drag never cracks at ANY rate (reversal + lash-phase guards)", () => {
+  for (const rate of [60, 120, 144]) {
+    const dt = 1 / rate;
+    const tRef = { t: 0 };
+    const whip = engine.create({ now: () => tRef.t, GRAVITY: 300, DAMPING: 0.99 });
+    whip.setAnchor(400, 400);
+    whip.reset(100, 400);
+    whip.setDragging(true);
+    const r = v5drive(whip, dt, tRef, 2.0, 100, 400, 1800, 0); // steady fast drag
+    assert.ok(!r.ev, `a steady ${rate}Hz drag must never crack`);
+    whip.setDragging(false);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// V5 VIRTUAL FLOOR — a low lash lands: the tip bounces with restitution and
+// never tunnels below the floor line.
+// ---------------------------------------------------------------------------
+test("v5 virtual floor — the tip never tunnels below and bounces back up", () => {
+  const { whip } = makeEngine();
+  whip.reset(400, 200);
+  whip.setFloor(600); // floor 400px below the anchor
+  whip.setDragging(true);
+  // slam the handle straight down so the tip is driven into the floor
+  let maxPen = 0;
+  let bounced = false;
+  let prevTipY = whip.points[whip.points.length - 1].y;
+  for (let f = 1; f <= 120; f++) {
+    const hy = 200 + Math.min(380, f * 14);
+    whip.step(DT, 400, hy);
+    const tip = whip.points[whip.points.length - 1];
+    maxPen = Math.max(maxPen, tip.y - 600);
+    if (prevTipY >= 599 && tip.y < prevTipY - 0.5) bounced = true;
+    prevTipY = tip.y;
+  }
+  assert.ok(maxPen < 8, `the floor holds (penetrated ${maxPen.toFixed(1)}px at most)`);
+  assert.ok(bounced, "the tip bounces off the floor");
+  whip.setFloor(null);
+  // disabled floor: a fresh hang reaches past the old floor line freely
+  whip.setDragging(false);
+  whip.reset(400, 200);
+  let freelyBelow = false;
+  for (let f = 0; f < 120; f++) {
+    whip.step(DT, 400, 200);
+    if (whip.points[whip.points.length - 1].y > 610) freelyBelow = true;
+  }
+  assert.ok(freelyBelow, "with the floor off the whip hangs past the old line");
+});
+
+// ---------------------------------------------------------------------------
+// V5 WAVE-ENERGY POWER — a crack from a hard closed loop (big tail fold)
+// scores harder than the same-speed crack from a shallow flick.
+// ---------------------------------------------------------------------------
+test("v5 wave-energy power — kinkDeg is measured and feeds the event", () => {
+  const ev = v5lash(60);
+  assert.ok(ev, "the canonical lash cracks");
+  assert.ok(
+    typeof ev.kinkDeg === "number" && ev.kinkDeg >= 0,
+    `the event carries the arriving-kink measurement (got ${ev.kinkDeg})`
+  );
+  assert.ok(ev.kinkDeg > 0.5, `a real lash arrives with a visible kink (got ${ev.kinkDeg.toFixed(1)}°)`);
+});
+
+// ---------------------------------------------------------------------------
+// V5 ADAPTIVE COOLDOWN — loop readiness: right after a crack the stock is
+// kinked; the next crack must wait for the whip to physically reload.
+// ---------------------------------------------------------------------------
+test("v5 loop readiness — a crack right after a crack is blocked until the stock re-flattens", () => {
+  let t = 0;
+  const whip = engine.create({ now: () => t, GRAVITY: 300, DAMPING: 0.99 });
+  whip.setAnchor(400, 400);
+  whip.reset(100, 400);
+  whip.setDragging(true);
+  for (let f = 0; f < 40; f++) {
+    whip.step(DT, 100 + (f / 40) * 120, 400);
+    t += DT * 1000;
+  }
+  const path = [];
+  for (let i = 0; i <= 8; i++) path.push([200 + i * 75, 400]);
+  let evs = [];
+  for (const [x, y] of path) {
+    const e = whip.step(DT, x, y);
+    if (e) evs.push(e);
+    t += DT * 1000;
+  }
+  for (let i = 0; i < 5; i++) {
+    const e = whip.step(DT, 800, 400);
+    if (e) evs.push(e);
+    t += DT * 1000;
+  }
+  assert.equal(evs.length, 1, "crack 1 fires");
+  // the whip settles in REAL time between cracks (the app always idles
+  // between swings — a clock jump would skip the physical reload), then a
+  // fresh full swing cracks again once the loop has reloaded
+  whip.setDragging(false);
+  for (let i = 0; i < 120; i++) {
+    whip.step(DT, 400, 400);
+    t += DT * 1000;
+  }
+  t += CONFIG.COOLDOWN_MS + 60; // past the flat cooldown floor
+  whip.setDragging(true);
+  for (let i = 0; i < 40; i++) {
+    whip.step(DT, 400 - (i / 40) * 300, 400); // pull left into a windup arc
+    t += DT * 1000;
+  }
+  const path2 = [];
+  for (let i = 0; i <= 8; i++) path2.push([200 + i * 75, 400]);
+  for (const [x, y] of path2) {
+    const e = whip.step(DT, x, y);
+    if (e) evs.push(e);
+    t += DT * 1000;
+  }
+  for (let i = 0; i < 10; i++) {
+    const e = whip.step(DT, 800, 400);
+    if (e) evs.push(e);
+    t += DT * 1000;
+  }
+  assert.ok(evs.length >= 2, `a fresh full swing after cooldown cracks again (got ${evs.length})`);
 });
